@@ -5,18 +5,18 @@
 </p>
 
 <p align="center">
-  <strong>轻量、绿色便携、100% 本地离线的跨平台多配置 Chromium 浏览器隔离工作台</strong><br/>
-  <sub>Lightweight · Portable · 100% Offline · Zero Subscription · Windows / macOS / Linux</sub>
+  <strong>轻量、绿色便携、100% 本地离线的跨平台多配置 Chromium 浏览器隔离工作台（v2.0）</strong><br/>
+  <sub>Lightweight · Portable · Local Vault Encryption · Native CDP Overrides · Windows / macOS / Linux</sub>
 </p>
 
 <p align="center">
-  <img alt="License" src="https://img.shields.io/badge/License-MIT-10b981?style=flat-square" />
-  <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-3b82f6?style=flat-square" />
-  <img alt="Python" src="https://img.shields.io/badge/Python-3.10%2B-6366f1?style=flat-square" />
+  <img alt="Version" src="https://img.shields.io/badge/Release-v2.0.0-10b981?style=flat-square" />
+  <img alt="License" src="https://img.shields.io/badge/License-MIT-3b82f6?style=flat-square" />
+  <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-6366f1?style=flat-square" />
   <img alt="Offline UI" src="https://img.shields.io/badge/UI-100%25%20Offline%20Zero%20CDN-0d9488?style=flat-square" />
 </p>
 
-[中文说明](#中文说明) | [核心差异与优势](#为什么选择-multiprofile-browser-hub与同类工具的核心差异) | [界面预览](#界面预览) | [快速开始](#快速开始) | [English](#english)
+[中文说明](#中文说明) | [v2.0 核心升级](#v20-核心升级) | [架构说明与能力边界](#架构说明与能力边界诚实透明说明) | [界面预览](#界面预览) | [快速开始](#快速开始) | [English](#english)
 
 ---
 
@@ -26,43 +26,68 @@
 
 ---
 
-## 为什么选择 MultiProfile Browser Hub？（与同类工具的核心差异）
+## v2.0 核心升级
 
-市面上常见的多开/隔离浏览器要么是动辄几百 MB 的收费云端客户端，要么是需要手动配环境、重装系统就报错的脚本工具。本项目针对这些痛点做了深度工程重构：
+针对社区反馈与安全/隔离深度评测，**v2.0** 完成了以下重点工程升级：
 
-| 对比维度 | MultiProfile Browser Hub (本项目) | 传统商业多开浏览器 | 普通开源脚本 |
+1. **🛡️ 本地保险库主密码加密 (`vault_crypto.py`)**：
+   - 新增可选主密码加密模式（纯标准库零依赖：**PBKDF2-HMAC-SHA256 200,000 次迭代 + SHA256-CTR + HMAC-SHA256 Encrypt-then-MAC**）。
+   - 自动加密落盘 `profiles.json` 中的**密码、2FA (TOTP) 密钥、代理账密**；主密码永不写入硬盘，支持侧边栏一键锁定/解锁/关闭。
+2. **🌍 CDP 协议原生级时区与语言覆盖**：
+   - 通过原生 Chrome DevTools Protocol 下发 `Emulation.setTimezoneOverride` 与 `Emulation.setLocaleOverride`（浏览器 ICU 引擎层生效，而非易被检测的 JS `Date` 魔改），并配套 UA + Client Hints (`userAgentMetadata`)。
+3. **🎨 Canvas 全路径加噪（修复直接读像素绕过）**：
+   - 在 `CanvasRenderingContext2D.prototype.getImageData` 返回副本上注入确定性微扰，同时对 `toDataURL` / `toBlob` / `OffscreenCanvas.prototype.convertToBlob` 采用离屏克隆加噪，**不再污染原始画布**，且直接读取像素与导出图片均生效。
+4. **🖥️ 扩展 WebGL / MediaDevices / ClientRects 一致性与 Native-Code 伪装**：
+   - WebGL1/WebGL2 除 Vendor/Renderer 外，同步统一 `MAX_TEXTURE_SIZE`、`MAX_RENDERBUFFER_SIZE`、`MAX_VERTEX_ATTRIBS`、`MAX_VIEWPORT_DIMS`、`VERSION`、`SHADING_LANGUAGE_VERSION` 等参数。
+   - 新增按配置确定性派生的 `navigator.mediaDevices.enumerateDevices()` 虚拟设备 ID、`ClientRects` 亚像素微扰与桌面电池状态归一化。
+   - 使用 `WeakMap` + `Function.prototype.toString` 伪装所有覆写函数与 getter 为 `[native code]`，并移除 `window` 上的可见全局标志位（`Reflect.ownKeys(window)` 零残留）。
+5. **🧩 单配置独立内核绑定（支持多浏览器 / 自编译 Chromium）**：
+   - 自动探测本机已安装的 Chrome / Edge / Brave / Chromium / Vivaldi，允许**为每个配置单独指定浏览器内核路径**，便于在同一工作台下混用不同版本内核或自定义编译内核。
+6. **🧪 内置离线环境隔离自检页 (`/test-env`)**：
+   - 无需外网，一键在任意独立配置窗口中打开自检页，实时对比 UA/Client Hints、时区、语言、WebGL 参数、Canvas (`toDataURL` + `getImageData`) 哈希、Audio 哈希、MediaDevices 及 `Function.prototype.toString` 检测结果。
+
+---
+
+## 为什么选择 MultiProfile Browser Hub？
+
+| 对比维度 | MultiProfile Browser Hub v2.0 | 传统商业多开浏览器 | 普通开源脚本 |
 | :--- | :--- | :--- | :--- |
-| **安装包体积** | **Windows 完整免安装便携包仅 ~18.5 MB** | 通常 300 MB ~ 1 GB+ | 需自行装 Python / Node 及上百 MB 驱动 |
-| **隐私与数据归属** | **100% 本地离线存储**，无需注册登录，零云端上报 | 强制登录厂商账号，配置上传云端 | 参差不齐 |
+| **安装包体积** | **Windows 完整免安装便携包仅 ~18.6 MB** | 通常 300 MB ~ 1 GB+ | 需自行装 Python / Node 及上百 MB 驱动 |
+| **隐私与数据安全** | **100% 本地离线 + 可选主密码加密保险库**，零云端上报 | 强制登录厂商账号，配置上传云端 | 多为明文 JSON，缺少保护 |
 | **使用成本** | **MIT 协议永久免费开源**，无环境数量限制 | 按环境数/团队人数按月订阅收费 | 免费但功能零散 |
-| **重装系统 / 跨机拷贝** | **全相对路径 + 自愈启动器**：自动修复失效路径、清理残留 `SingletonLock`、自动避开 Windows 保留/占用端口 | 依赖云端同步或重装客户端 | 拷到新电脑或重装系统后常直接打不开 |
-| **底层 CDP 引擎** | **自研纯 Python 轻量 RFC-6455 CDP 引擎**，零第三方驱动依赖，启动更快、优雅关窗确保 Cookie 落盘 | 私有魔改内核，更新慢、资源占用高 | 依赖 Playwright/Selenium 驱动，体积臃肿 |
-| **断网 / 内网可用性** | **前端 100% 本地化（零外部 CDN）**，深浅双主题断网秒开 | 断网无法登录客户端 | 常见引用外部 Tailwind/FontAwesome CDN 导致断网界面错乱 |
-| **一站式效率工具** | 内置 **离线 TOTP 2FA 保险库** + **HTTP/SOCKS5 代理测速** + **Cookie 域查看器** + **JSON 备份迁移** | 往往需配合外部插件或升级付费版 | 仅提供单一启动功能 |
+| **重装系统 / 跨机拷贝** | **全相对路径 + 自愈启动器**：自动修复路径、清理 `SingletonLock`、自动避开占用端口 | 依赖云端同步或重装客户端 | 拷到新电脑或重装系统后常报错 |
+| **底层 CDP 引擎** | **自研纯 Python 轻量 RFC-6455 CDP 引擎**，零 Playwright/Selenium 驱动依赖 | 私有魔改内核，更新慢、内存占用高 | 依赖重型自动化驱动 |
+| **断网 / 内网可用性** | **前端 100% 本地化（零外部 CDN）** + 内置离线 `/test-env` 自检页 | 断网无法登录客户端 | 依赖外部 CDN 或外网检测站 |
+
+---
+
+## 架构说明与能力边界（诚实透明说明）
+
+我们认为开源安全/隔离工具应当**清楚说明每一层的实现原理与物理边界**，不夸大宣传：
+
+| 隔离层级 | 本项目实现方式 | 隔离效果评估 |
+| :--- | :--- | :--- |
+| **会话与存储隔离** | 独立 `--user-data-dir` 沙箱目录 | **引擎级真隔离**：Cookies、LocalStorage、IndexedDB、Cache、ServiceWorker 互不串联 |
+| **网络出口与 WebRTC** | 单环境独立 HTTP/SOCKS5 代理 + `disable_non_proxied_udp` | **进程级真隔离**：配合不同代理 IP 可隔离出口 IP 与局域网 WebRTC IP 泄漏 |
+| **时区 / 语言 / UA-CH** | 原生 CDP `Emulation.setTimezoneOverride` / `setLocaleOverride` / `setUserAgentOverride` | **协议级隔离**：由 Chromium ICU/网络层原生生效 |
+| **Canvas / WebGL / Audio / MediaDevices / ClientRects** | 启动期 CDP 注入 + `Function.prototype.toString` 原生伪装 | **应用层确定性微扰**：适用于常见前端指纹采集测试与隐私防护；但本质仍运行在标准 Chromium 内核之上 |
+| **TLS / JA3 / HTTP2 指纹与底层 C++ 内核特征** | 取决于所绑定的 Chromium 可执行文件本身 | **物理边界**：标准 Chrome 同一二进制共享相同 TLS/JA3 握手特征。本项目支持**单配置绑定不同内核路径**（如 Chrome / Edge / Brave 或自编译 Chromium），但若面向极高强度的商业级内核风控对抗，仍需定制编译 Chromium C++ 内核或 TLS 代理网关 |
 
 ---
 
 ## 界面预览
 
-### 深邃暗夜工作台（默认主题）
+### 深邃暗夜工作台（v2.0 · 含本地加密保险库状态与一键自检入口）
 ![Workspace Dark](docs/screenshots/workspace-dark.png)
 
 ### 简约明亮主题（一键切换）
 ![Workspace Light](docs/screenshots/workspace-light.png)
 
+### 本地离线环境隔离自检页 (`/test-env`)
+![Environment Self-Test](docs/screenshots/test-env.png)
+
 ### 本地离线 2FA (TOTP) 令牌保险库
 ![TOTP Vault](docs/screenshots/totp-vault.png)
-
----
-
-## 核心功能一览
-
-- **全独立浏览器沙箱**：每个配置独享独立 `User-Data-Dir`（Cookies / LocalStorage / Cache 零串联）与动态分配的远程调试端口，支持错峰批量多开与 CDP 优雅关闭。
-- **可自定义测试环境参数**：支持为每个测试配置设置操作系统标识、窗口分辨率、User-Agent、语言、WebRTC 策略及确定性 WebGL / Canvas / Audio 测试参数。
-- **极速本地存储感知**：内置文件锁预检与 `mtime` 缓存，毫秒级统计每个环境的 Cookies 数量与域名分布，并支持一键清理单个沙箱缓存。
-- **本地离线 TOTP (2FA) 保险库**：内置 RFC 6238 TOTP 算法，每秒平滑倒计时刷新，点击卡片即复制，密钥仅存本机。
-- **标准代理配置与测速**：支持 HTTP / HTTPS / SOCKS5（含账密认证）代理配置，内置真实出口 IP 与延迟检测。
-- **完整运维体验**：支持配置克隆（自动换新参数）、批量修改分组/代理、文本批量导入导出、完整 JSON 跨平台备份与一键恢复，以及跨平台运行环境自检面板。
 
 ---
 
@@ -100,21 +125,26 @@ python app_runner.py
 
 本项目为通用多配置浏览器隔离与本地开发测试工具，采用 MIT 协议开源：
 1. 本项目**仅限用于个人网页开发调试、多环境 QA 测试、浏览器会话隔离与隐私保护技术学习**。
-2. 所有配置、备忘与 2FA 密钥均仅保存在用户本机 `data/` 目录中，软件不会向任何第三方服务器上传数据。
+2. 所有配置、备忘与 2FA 密钥均仅保存在用户本机 `data/` 目录中（建议在工作台侧边栏开启**主密码加密保险库**），软件不会向任何第三方服务器上传数据。
 3. 严禁将本项目用于任何违反所在国家/地区法律法规、侵害他人合法权益或违反目标网站服务条款（ToS）的用途。因不当使用产生的一切责任由使用者自行承担。
 
 ---
 
 ## English
 
-**MultiProfile Browser Hub** is a lightweight, portable, 100% offline, cross-platform (**Windows / macOS / Linux**) isolated Chromium workspace manager designed for web development, multi-environment QA testing, and browser session isolation.
+**MultiProfile Browser Hub v2.0** is a lightweight, portable, 100% offline, cross-platform (**Windows / macOS / Linux**) isolated Chromium workspace manager designed for web development, multi-environment QA testing, and browser session isolation.
 
-### Why MultiProfile Browser Hub?
-- **Ultra-Lightweight Portable Bundle (~18.5 MB on Windows)**: Ships with a slim bundled Python 3.12 runtime — extract and run without installing Python or 500 MB+ Electron binaries.
-- **100% Local & Privacy-First**: Zero cloud accounts, zero telemetry, zero subscription fees (MIT licensed).
-- **Self-Healing Portable Architecture**: Relative storage paths, automatic stale `SingletonLock` cleanup, dynamic free-port allocation, and cross-machine copy-and-run portability.
-- **Pure-Python Lightweight CDP Engine**: Built-in minimal RFC-6455 WebSocket CDP client (zero Playwright/Selenium driver bloat) for per-profile environment overrides and clean graceful shutdown.
-- **Zero-CDN Offline UI**: Bundled Vue 3 with Dark & Light themes, offline TOTP (2FA) vault, HTTP/HTTPS/SOCKS5 proxy connectivity tester, cookie domain inspector, and JSON backup/restore.
+### What's New in v2.0
+- **Encrypted Local Vault (`vault_crypto.py`)**: Zero-dependency master-password encryption (`PBKDF2-HMAC-SHA256` 200k iterations + `SHA256-CTR` + `HMAC-SHA256` Encrypt-then-MAC) protecting stored passwords, TOTP 2FA secrets, and proxy credentials in `profiles.json`.
+- **Native CDP Timezone & Locale Overrides**: Uses Chromium's protocol-level `Emulation.setTimezoneOverride` and `Emulation.setLocaleOverride` alongside `Emulation.setUserAgentOverride` (with Client Hints).
+- **Full-Path Canvas, WebGL, MediaDevices & Native-Code Masking**: Patches `CanvasRenderingContext2D.prototype.getImageData` plus non-mutating offscreen export (`toDataURL` / `toBlob` / `OffscreenCanvas`), expands WebGL1/2 parameter consistency, adds deterministic `enumerateDevices()` & `ClientRects` micro-jitter, and masks overrides via `Function.prototype.toString` with zero visible global window flags.
+- **Per-Profile Browser Binary Selection**: Bind different installed Chromium-family binaries (Chrome, Edge, Brave, or custom-compiled Chromium) per profile.
+- **Built-In Offline Self-Test Page (`/test-env`)**: Launch any profile into `/test-env` to inspect live UA/Client Hints, timezone, locale, WebGL params, Canvas `toDataURL` + `getImageData` hashes, Audio hash, MediaDevices, and native-code masking checks.
+
+### Honest Architectural Boundaries
+- **True Engine-Level Isolation**: Per-profile `--user-data-dir` (Cookies, LocalStorage, Cache, IndexedDB) and per-profile HTTP/SOCKS5 proxy + WebRTC policy.
+- **Protocol & JS-Layer Isolation**: Timezone, locale, UA/Client Hints, Canvas, WebGL, Audio, MediaDevices, and ClientRects.
+- **Kernel/Network Boundary**: Profiles sharing the same stock Chromium binary share the same underlying TLS/JA3 handshake characteristics. Per-profile binary selection lets power users mix Chrome/Edge/Brave or custom Chromium builds; kernel-level anti-fingerprinting requires custom-compiled Chromium forks or TLS gateways.
 
 ### License
 [MIT License](LICENSE)

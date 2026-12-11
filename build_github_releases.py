@@ -23,6 +23,7 @@ CORE_FILES = [
     "app_runner.py",
     "backend.py",
     "cdp_helper.py",
+    "vault_crypto.py",
     "requirements.txt",
     "README.md",
     "LICENSE",

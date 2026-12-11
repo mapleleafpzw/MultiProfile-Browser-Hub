@@ -1,13 +1,16 @@
 # -*- coding: utf-8 -*-
-"""MultiProfile Browser Hub - Cross-Platform Isolated Browser Workspace
-======================================================================
+"""MultiProfile Browser Hub v2.0 - Cross-Platform Isolated Browser Workspace
+===========================================================================
 Open-source multi-profile Chromium workspace manager (Windows / macOS / Linux):
 - Portable relative-path storage for easy cross-machine migration
 - Isolated User-Data-Dir sandboxes with independent remote debugging ports
-- Configurable browser environment parameters (UA / Screen / Language / WebGL / Canvas / Audio / WebRTC)
-- Local TOTP (2FA) token generator vault
-- Standard HTTP / HTTPS / SOCKS5 proxy configuration & connectivity tester
-- Profile cloning, batch import/export, JSON backup/restore, cookie summary & cache reset
+- Optional master-password local vault encryption (PBKDF2-HMAC-SHA256 + CTR-HMAC)
+- Native CDP protocol overrides (User-Agent/Client Hints, Timezone, Locale)
+- Enhanced deterministic JS environment overrides (Canvas getImageData + export,
+  cohesive WebGL1/2 params, AudioBuffer, MediaDevices, ClientRects, toString masking)
+- Per-profile custom Chromium/Edge/Brave binary selection for distinct engine/TLS profiles
+- Built-in offline Environment Self-Test dashboard (/test-env)
+- Local TOTP (2FA) token generator vault & standard HTTP/HTTPS/SOCKS5 proxy tester
 """
 
 import asyncio
@@ -22,21 +25,25 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from cdp_helper import (
+    AsyncCDPClient,
     close_browser_via_cdp,
+    http_get_json_local,
     maintain_cdp_environment,
     test_proxy_connectivity,
 )
+from vault_crypto import LocalVault
 
 try:
     import pyotp
@@ -44,6 +51,7 @@ except ImportError:
     pyotp = None
 
 # ----------------- Paths -----------------
+APP_VERSION = "2.0.0"
 APP_DIR = Path(__file__).parent.resolve()
 DATA_DIR = APP_DIR / "data"
 PROFILES_DIR = DATA_DIR / "profiles"
@@ -51,10 +59,13 @@ STATIC_DIR = APP_DIR / "static"
 LOGS_DIR = DATA_DIR / "logs"
 PROFILES_FILE = DATA_DIR / "profiles.json"
 SETTINGS_FILE = DATA_DIR / "settings.json"
+VAULT_META_FILE = DATA_DIR / "vault.meta.json"
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 PROFILES_DIR.mkdir(parents=True, exist_ok=True)
 LOGS_DIR.mkdir(parents=True, exist_ok=True)
+
+vault = LocalVault(VAULT_META_FILE)
 
 CATEGORY_DEFAULT_URLS = {
     "web": "https://example.com",
@@ -64,8 +75,35 @@ CATEGORY_DEFAULT_URLS = {
     "custom": "about:blank",
 }
 
+TIMEZONE_PRESETS = [
+    "Auto",
+    "America/New_York",
+    "America/Los_Angeles",
+    "America/Chicago",
+    "Europe/London",
+    "Europe/Berlin",
+    "Asia/Tokyo",
+    "Asia/Singapore",
+    "Asia/Hong_Kong",
+    "Asia/Shanghai",
+    "Australia/Sydney",
+    "UTC",
+]
+
+TRANSIENT_PROFILE_KEYS = {
+    "is_running",
+    "pid",
+    "port",
+    "cookies_count",
+    "has_data",
+    "twofa_info",
+    "_password_locked",
+    "_twofa_secret_locked",
+    "_proxy_server_locked",
+}
+
 # ----------------- FastAPI Init -----------------
-app = FastAPI(title="MultiProfile Browser Hub", version="1.0.0")
+app = FastAPI(title="MultiProfile Browser Hub", version=APP_VERSION)
 
 app.add_middleware(
     CORSMiddleware,
@@ -132,6 +170,85 @@ def _find_windows_registry_browser(exe_name: str) -> Optional[str]:
     return None
 
 
+def detect_installed_browsers() -> List[Dict[str, str]]:
+    """Return all detected Chromium-family browsers on this host for per-profile engine binding."""
+    found: List[Dict[str, str]] = []
+    seen = set()
+
+    def _add(label: str, path: Optional[str]):
+        if not path or not os.path.exists(path):
+            return
+        norm = str(Path(path).resolve())
+        key = norm.lower() if sys.platform == "win32" else norm
+        if key not in seen:
+            seen.add(key)
+            found.append({"name": label, "path": norm})
+
+    if sys.platform == "win32":
+        win_candidates = [
+            ("Google Chrome", os.path.expandvars(r"%PROGRAMFILES%\Google\Chrome\Application\chrome.exe")),
+            ("Google Chrome", os.path.expandvars(r"%PROGRAMFILES(X86)%\Google\Chrome\Application\chrome.exe")),
+            ("Google Chrome", os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe")),
+            ("Google Chrome", r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            ("Google Chrome", r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+            ("Microsoft Edge", os.path.expandvars(r"%PROGRAMFILES(X86)%\Microsoft\Edge\Application\msedge.exe")),
+            ("Microsoft Edge", os.path.expandvars(r"%PROGRAMFILES%\Microsoft\Edge\Application\msedge.exe")),
+            ("Microsoft Edge", os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\Edge\Application\msedge.exe")),
+            ("Brave Browser", os.path.expandvars(r"%PROGRAMFILES%\BraveSoftware\Brave-Browser\Application\brave.exe")),
+            ("Brave Browser", os.path.expandvars(r"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\Application\brave.exe")),
+            ("Chromium", os.path.expandvars(r"%LOCALAPPDATA%\Chromium\Application\chrome.exe")),
+            ("Vivaldi", os.path.expandvars(r"%LOCALAPPDATA%\Vivaldi\Application\vivaldi.exe")),
+        ]
+        for label, c in win_candidates:
+            _add(label, c)
+        for label, exe_name in (
+            ("Google Chrome", "chrome.exe"),
+            ("Microsoft Edge", "msedge.exe"),
+            ("Brave Browser", "brave.exe"),
+        ):
+            _add(label, _find_windows_registry_browser(exe_name))
+        for label, exe_name in (
+            ("Google Chrome", "chrome"),
+            ("Microsoft Edge", "msedge"),
+            ("Chromium", "chromium"),
+            ("Brave Browser", "brave"),
+        ):
+            _add(label, shutil.which(exe_name))
+        return found
+
+    if sys.platform == "darwin":
+        home = str(Path.home())
+        mac_candidates = [
+            ("Google Chrome", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            ("Google Chrome", f"{home}/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            ("Microsoft Edge", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+            ("Microsoft Edge", f"{home}/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+            ("Brave Browser", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
+            ("Chromium", "/Applications/Chromium.app/Contents/MacOS/Chromium"),
+            ("Arc", "/Applications/Arc.app/Contents/MacOS/Arc"),
+        ]
+        for label, c in mac_candidates:
+            _add(label, c)
+        for label, exe_name in (
+            ("Google Chrome", "google-chrome"),
+            ("Chromium", "chromium"),
+            ("Microsoft Edge", "microsoft-edge"),
+        ):
+            _add(label, shutil.which(exe_name))
+        return found
+
+    for label, exe_name in (
+        ("Google Chrome", "google-chrome"),
+        ("Google Chrome", "google-chrome-stable"),
+        ("Chromium", "chromium"),
+        ("Chromium", "chromium-browser"),
+        ("Microsoft Edge", "microsoft-edge"),
+        ("Brave Browser", "brave-browser"),
+    ):
+        _add(label, shutil.which(exe_name))
+    return found
+
+
 def get_chrome_exe(custom_path: Optional[str] = None) -> str:
     """Detect installed Chromium-based browser across Windows, macOS, and Linux."""
     if not custom_path:
@@ -139,63 +256,8 @@ def get_chrome_exe(custom_path: Optional[str] = None) -> str:
     if custom_path and os.path.exists(custom_path):
         return custom_path
 
-    if sys.platform == "win32":
-        candidates = [
-            os.path.expandvars(r"%PROGRAMFILES%\Google\Chrome\Application\chrome.exe"),
-            os.path.expandvars(r"%PROGRAMFILES(X86)%\Google\Chrome\Application\chrome.exe"),
-            os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
-            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-            os.path.expandvars(r"%PROGRAMFILES(X86)%\Microsoft\Edge\Application\msedge.exe"),
-            os.path.expandvars(r"%PROGRAMFILES%\Microsoft\Edge\Application\msedge.exe"),
-            os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\Edge\Application\msedge.exe"),
-            os.path.expandvars(r"%PROGRAMFILES%\BraveSoftware\Brave-Browser\Application\brave.exe"),
-            os.path.expandvars(r"%LOCALAPPDATA%\Chromium\Application\chrome.exe"),
-        ]
-        for c in candidates:
-            if c and os.path.exists(c):
-                return c
-        for exe_name in ("chrome.exe", "msedge.exe", "brave.exe"):
-            reg_hit = _find_windows_registry_browser(exe_name)
-            if reg_hit:
-                return reg_hit
-        for exe_name in ("chrome", "msedge", "chromium", "brave"):
-            found = shutil.which(exe_name)
-            if found:
-                return found
-        return ""
-
-    if sys.platform == "darwin":
-        home = str(Path.home())
-        candidates = [
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-            f"{home}/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-            f"{home}/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-            "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        ]
-        for c in candidates:
-            if os.path.exists(c):
-                return c
-        for exe_name in ("google-chrome", "chromium", "microsoft-edge"):
-            found = shutil.which(exe_name)
-            if found:
-                return found
-        return ""
-
-    for exe_name in (
-        "google-chrome",
-        "google-chrome-stable",
-        "chromium",
-        "chromium-browser",
-        "microsoft-edge",
-        "brave-browser",
-    ):
-        found = shutil.which(exe_name)
-        if found:
-            return found
-    return ""
+    detected = detect_installed_browsers()
+    return detected[0]["path"] if detected else ""
 
 
 # ----------------- Models -----------------
@@ -203,10 +265,11 @@ class EnvironmentConfig(BaseModel):
     os: Optional[str] = "Windows"
     ua: Optional[str] = (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     )
     screen: Optional[str] = "1920x1080"
     lang: Optional[str] = "en-US,en;q=0.9"
+    timezone: Optional[str] = "Auto"
     canvas_noise: Optional[bool] = True
     webgl_vendor: Optional[str] = "Google Inc. (NVIDIA)"
     audio_noise: Optional[bool] = True
@@ -226,6 +289,7 @@ class ProfileItem(BaseModel):
     twofa_secret: Optional[str] = ""
     proxy_mode: Optional[str] = "direct"  # direct | custom
     proxy_server: Optional[str] = ""
+    browser_executable: Optional[str] = ""
     environment: Optional[EnvironmentConfig] = None
     user_data_dir: Optional[str] = ""
     notes: Optional[str] = ""
@@ -256,6 +320,7 @@ class BatchUpdateRequest(BaseModel):
 
 class ActionRequest(BaseModel):
     id: str
+    url: Optional[str] = ""
 
 
 class ProxyTestRequest(BaseModel):
@@ -270,6 +335,10 @@ class ExportRequest(BaseModel):
 class ImportJsonRequest(BaseModel):
     profiles: List[dict]
     overwrite_existing: Optional[bool] = False
+
+
+class VaultPasswordRequest(BaseModel):
+    password: str
 
 
 # ----------------- Runtime Tracking -----------------
@@ -292,11 +361,11 @@ def generate_random_environment(os_type: str = "Auto") -> EnvironmentConfig:
 
     screens = ["1920x1080", "1920x1080", "1440x900", "1536x864", "1680x1050", "2560x1440"]
     chrome_versions = [
-        "128.0.6613.138",
         "129.0.6668.100",
         "130.0.6723.92",
         "131.0.6778.86",
         "132.0.6834.110",
+        "133.0.6943.54",
     ]
     ver = random.choice(chrome_versions)
 
@@ -328,6 +397,7 @@ def generate_random_environment(os_type: str = "Auto") -> EnvironmentConfig:
         ua=ua,
         screen=random.choice(screens),
         lang="en-US,en;q=0.9",
+        timezone="Auto",
         canvas_noise=True,
         webgl_vendor=random.choice(webgl_vendors),
         audio_noise=True,
@@ -450,6 +520,10 @@ def get_profile_cookies_summary(profile_dir: Path) -> Dict[str, Any]:
     return {"total": total, "domains": domains}
 
 
+def _strip_transient_fields(prof: dict) -> dict:
+    return {k: v for k, v in prof.items() if k not in TRANSIENT_PROFILE_KEYS}
+
+
 def _normalize_profile_paths(profiles: List[dict]) -> bool:
     changed = False
     for p in profiles:
@@ -462,12 +536,19 @@ def _normalize_profile_paths(profiles: List[dict]) -> bool:
             (APP_DIR / rel).mkdir(parents=True, exist_ok=True)
             p["user_data_dir"] = rel
             changed = True
+        env = p.get("environment")
+        if isinstance(env, dict) and "timezone" not in env:
+            env["timezone"] = "Auto"
+            changed = True
+        if "browser_executable" not in p:
+            p["browser_executable"] = ""
+            changed = True
     return changed
 
 
-def load_profiles() -> List[dict]:
+def load_raw_profiles() -> List[dict]:
     if not PROFILES_FILE.exists():
-        save_profiles([])
+        save_raw_profiles([])
         return []
     try:
         with open(PROFILES_FILE, "r", encoding="utf-8") as f:
@@ -475,15 +556,35 @@ def load_profiles() -> List[dict]:
         if not isinstance(profiles, list):
             return []
         if _normalize_profile_paths(profiles):
-            save_profiles(profiles)
+            save_raw_profiles(profiles)
         return profiles
     except Exception:
         return []
 
 
-def save_profiles(profiles: List[dict]):
+def save_raw_profiles(profiles: List[dict]):
+    cleaned = [_strip_transient_fields(p) for p in profiles]
     with open(PROFILES_FILE, "w", encoding="utf-8") as f:
-        json.dump(profiles, f, ensure_ascii=False, indent=2)
+        json.dump(cleaned, f, ensure_ascii=False, indent=2)
+
+
+def load_profiles() -> List[dict]:
+    raw = load_raw_profiles()
+    return [vault.decrypt_profile(p) for p in raw]
+
+
+def save_profiles(profiles: List[dict]):
+    if vault.is_enabled() and not vault.is_unlocked():
+        raise PermissionError("本地保险库已锁定，请先解锁后再保存修改")
+    cleaned = [_strip_transient_fields(p) for p in profiles]
+    if vault.is_enabled() and vault.is_unlocked():
+        cleaned = [vault.encrypt_profile(p) for p in cleaned]
+    with open(PROFILES_FILE, "w", encoding="utf-8") as f:
+        json.dump(cleaned, f, ensure_ascii=False, indent=2)
+
+
+def _locked_error() -> dict:
+    return {"success": False, "error": "本地保险库已锁定，请先在侧边栏输入主密码解锁后再执行此操作"}
 
 
 def generate_next_id(profiles: List[dict]) -> str:
@@ -556,18 +657,47 @@ def _spawn_cdp_env_task(port: int, pid_str: str, env_cfg: dict, proc: subprocess
         threading.Thread(target=_runner, daemon=True).start()
 
 
-# ----------------- API Routes -----------------
+async def _open_tab_via_cdp(port: int, url: str) -> bool:
+    info = await asyncio.to_thread(http_get_json_local, f"http://127.0.0.1:{port}/json/version", 0.8)
+    ws_url = info.get("webSocketDebuggerUrl") if info else None
+    if not ws_url:
+        return False
+    client = AsyncCDPClient(ws_url)
+    try:
+        await client.connect(timeout=2.0)
+        await client.call("Target.createTarget", {"url": url}, timeout=2.0)
+        return True
+    except Exception:
+        return False
+    finally:
+        await client.close()
+
+
+# ----------------- Pages & Health -----------------
 @app.get("/")
 def get_workbench():
     index_path = STATIC_DIR / "index.html"
     if index_path.exists():
         return FileResponse(index_path)
-    return HTMLResponse("<h2>MultiProfile Browser Hub is ready.</h2>")
+    return HTMLResponse("<h2>MultiProfile Browser Hub v2.0 is ready.</h2>")
+
+
+@app.get("/test-env")
+def get_test_env_page():
+    page_path = STATIC_DIR / "test_env.html"
+    if page_path.exists():
+        return FileResponse(page_path)
+    return HTMLResponse("<h2>Environment Self-Test page not found.</h2>", status_code=404)
 
 
 @app.get("/api/health")
 def health_check():
-    return {"success": True, "app_id": "multiprofile-browser-hub", "version": "1.0.0"}
+    return {
+        "success": True,
+        "app_id": "multiprofile-browser-hub",
+        "version": APP_VERSION,
+        "vault": vault.status(),
+    }
 
 
 @app.post("/api/ui/heartbeat")
@@ -577,16 +707,77 @@ def ui_heartbeat():
     return {"success": True}
 
 
+# ----------------- Vault Encryption Routes -----------------
+@app.get("/api/vault/status")
+def get_vault_status():
+    return {"success": True, **vault.status()}
+
+
+@app.post("/api/vault/setup")
+async def setup_vault(req: VaultPasswordRequest):
+    if vault.is_enabled():
+        return {"success": False, "error": "本地保险库已启用加密，如需重设请先关闭加密"}
+    async with profiles_lock:
+        raw = load_raw_profiles()
+        try:
+            vault.setup(req.password)
+        except ValueError as e:
+            return {"success": False, "error": str(e)}
+        save_profiles(raw)
+    return {"success": True, "vault": vault.status(), "message": "已启用主密码加密，所有敏感字段已自动加密落盘"}
+
+
+@app.post("/api/vault/unlock")
+def unlock_vault(req: VaultPasswordRequest):
+    if not vault.is_enabled():
+        return {"success": True, "vault": vault.status()}
+    if not vault.unlock(req.password):
+        return {"success": False, "error": "主密码不正确，请重试"}
+    return {"success": True, "vault": vault.status(), "message": "保险库已解锁"}
+
+
+@app.post("/api/vault/lock")
+def lock_vault():
+    if not vault.is_enabled():
+        return {"success": False, "error": "尚未启用保险库加密"}
+    vault.lock()
+    return {"success": True, "vault": vault.status(), "message": "保险库已锁定"}
+
+
+@app.post("/api/vault/disable")
+async def disable_vault(req: VaultPasswordRequest):
+    if not vault.is_enabled():
+        return {"success": True, "vault": vault.status()}
+    if not vault.unlock(req.password):
+        return {"success": False, "error": "主密码不正确，无法关闭加密"}
+    async with profiles_lock:
+        decrypted = load_profiles()
+        vault.disable()
+        save_raw_profiles(decrypted)
+    return {"success": True, "vault": vault.status(), "message": "已关闭主密码加密并恢复明文存储"}
+
+
+# ----------------- System & Browser Discovery -----------------
+@app.get("/api/browsers/detected")
+def get_detected_browsers():
+    return {
+        "success": True,
+        "browsers": detect_installed_browsers(),
+        "timezones": TIMEZONE_PRESETS,
+    }
+
+
 @app.get("/api/status")
 def get_system_status():
-    profiles = load_profiles()
+    profiles = load_raw_profiles()
     active_count = _refresh_process_states(profiles)
     settings = load_settings()
+    detected = detect_installed_browsers()
     chrome_exe = get_chrome_exe(settings.get("browser_executable"))
     return {
         "success": True,
         "app_id": "multiprofile-browser-hub",
-        "version": "1.0.0",
+        "version": APP_VERSION,
         "os": platform.system(),
         "os_release": platform.release(),
         "arch": platform.machine(),
@@ -595,9 +786,12 @@ def get_system_status():
         "active_windows": active_count,
         "chrome_exe": chrome_exe,
         "chrome_available": bool(chrome_exe),
+        "detected_browsers": detected,
+        "timezones": TIMEZONE_PRESETS,
         "profiles_dir": str(PROFILES_DIR.resolve()),
         "app_dir": str(APP_DIR),
         "settings": settings,
+        "vault": vault.status(),
     }
 
 
@@ -607,6 +801,7 @@ def get_system_diagnostics():
     chrome_exe = get_chrome_exe(settings.get("browser_executable"))
     return {
         "success": True,
+        "version": APP_VERSION,
         "os": platform.system(),
         "platform": sys.platform,
         "machine": platform.machine(),
@@ -617,10 +812,13 @@ def get_system_diagnostics():
         "logs_dir": str(LOGS_DIR.resolve()),
         "chrome_exe": chrome_exe or "未检测到 Chrome / Edge / Chromium",
         "chrome_available": bool(chrome_exe),
+        "detected_browsers": detect_installed_browsers(),
         "pyotp_mode": "pyotp" if pyotp else "builtin-hmac",
+        "vault": vault.status(),
     }
 
 
+# ----------------- Profile CRUD -----------------
 @app.get("/api/profiles")
 def list_profiles():
     profiles = load_profiles()
@@ -633,11 +831,13 @@ def list_profiles():
         p["has_data"] = summary["total"] > 0
         sec = p.get("twofa_secret", "")
         p["twofa_info"] = calculate_totp(sec) if sec else None
-    return {"success": True, "profiles": profiles}
+    return {"success": True, "profiles": profiles, "vault": vault.status()}
 
 
 @app.post("/api/profiles/add")
 async def add_profile(req: ProfileItem):
+    if vault.status()["locked"]:
+        return _locked_error()
     async with profiles_lock:
         profiles = load_profiles()
         new_id = generate_next_id(profiles)
@@ -663,6 +863,7 @@ async def add_profile(req: ProfileItem):
             "twofa_secret": req.twofa_secret or "",
             "proxy_mode": req.proxy_mode or settings.get("default_proxy_mode", "direct"),
             "proxy_server": req.proxy_server or settings.get("default_proxy_server", ""),
+            "browser_executable": (req.browser_executable or "").strip(),
             "environment": env_cfg,
             "user_data_dir": rel_dir,
             "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -676,6 +877,8 @@ async def add_profile(req: ProfileItem):
 
 @app.post("/api/profiles/clone")
 async def clone_profile(req: ActionRequest):
+    if vault.status()["locked"]:
+        return _locked_error()
     async with profiles_lock:
         profiles = load_profiles()
         src = next((p for p in profiles if str(p["id"]) == str(req.id)), None)
@@ -688,7 +891,7 @@ async def clone_profile(req: ActionRequest):
         os_type = (src.get("environment") or {}).get("os", "Auto")
 
         cloned = {
-            **json.loads(json.dumps(src)),
+            **json.loads(json.dumps(_strip_transient_fields(src))),
             "id": new_id,
             "name": f"{src.get('name', 'Profile')}-Copy",
             "environment": generate_random_environment(os_type).model_dump(),
@@ -703,6 +906,8 @@ async def clone_profile(req: ActionRequest):
 
 @app.post("/api/profiles/update")
 async def update_profile(req: ProfileItem):
+    if vault.status()["locked"]:
+        return _locked_error()
     if not req.id:
         return {"success": False, "error": "缺少 profile ID"}
 
@@ -720,6 +925,7 @@ async def update_profile(req: ProfileItem):
                 p["twofa_secret"] = req.twofa_secret or ""
                 p["proxy_mode"] = req.proxy_mode or "direct"
                 p["proxy_server"] = req.proxy_server or ""
+                p["browser_executable"] = (req.browser_executable or "").strip()
                 p["notes"] = req.notes or ""
                 if req.environment:
                     p["environment"] = req.environment.model_dump()
@@ -735,6 +941,8 @@ async def update_profile(req: ProfileItem):
 
 @app.post("/api/profiles/batch-update")
 async def batch_update_profiles(req: BatchUpdateRequest):
+    if vault.status()["locked"]:
+        return _locked_error()
     id_set = {str(x) for x in req.ids}
     async with profiles_lock:
         profiles = load_profiles()
@@ -756,7 +964,7 @@ async def batch_update_profiles(req: BatchUpdateRequest):
 
 @app.get("/api/profiles/{profile_id}/cookies")
 def get_profile_cookies_info(profile_id: str):
-    profiles = load_profiles()
+    profiles = load_raw_profiles()
     prof = next((p for p in profiles if str(p["id"]) == str(profile_id)), None)
     if not prof:
         return {"success": False, "error": "配置不存在"}
@@ -770,7 +978,7 @@ async def clear_profile_cache(profile_id: str):
     if profile_id in running_processes:
         await close_browser_profile(ActionRequest(id=profile_id))
 
-    profiles = load_profiles()
+    profiles = load_raw_profiles()
     prof = next((p for p in profiles if str(p["id"]) == str(profile_id)), None)
     if not prof:
         return {"success": False, "error": "配置不存在"}
@@ -792,6 +1000,8 @@ async def batch_delete_profiles(req: BatchActionRequest):
 
 
 async def _delete_profiles_impl(ids: List[str], purge_data: bool = False):
+    if vault.status()["locked"]:
+        return _locked_error()
     id_set = set(ids)
     async with profiles_lock:
         for pid_str in id_set:
@@ -825,6 +1035,8 @@ async def _delete_profiles_impl(ids: List[str], purge_data: bool = False):
 
 @app.post("/api/profiles/batch-import")
 async def batch_import(req: BatchImportRequest):
+    if vault.status()["locked"]:
+        return _locked_error()
     lines = [l.strip() for l in req.raw_text.splitlines() if l.strip()]
     if not lines:
         return {"success": False, "error": "输入内容为空"}
@@ -871,6 +1083,7 @@ async def batch_import(req: BatchImportRequest):
                 "twofa_secret": twofa_secret,
                 "proxy_mode": req.proxy_mode or "direct",
                 "proxy_server": req.proxy_server or "",
+                "browser_executable": "",
                 "environment": generate_random_environment(req.os_type or "Auto").model_dump(),
                 "user_data_dir": rel_dir,
                 "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -886,6 +1099,8 @@ async def batch_import(req: BatchImportRequest):
 
 @app.post("/api/profiles/export")
 def export_profiles(req: ExportRequest):
+    if vault.status()["locked"]:
+        return _locked_error()
     profiles = load_profiles()
     if req.ids:
         id_set = {str(x) for x in req.ids}
@@ -914,6 +1129,8 @@ def export_profiles(req: ExportRequest):
 
 @app.post("/api/profiles/import-json")
 async def import_profiles_json(req: ImportJsonRequest):
+    if vault.status()["locked"]:
+        return _locked_error()
     async with profiles_lock:
         profiles = load_profiles()
         existing_by_id = {str(p["id"]): i for i, p in enumerate(profiles)}
@@ -922,7 +1139,7 @@ async def import_profiles_json(req: ImportJsonRequest):
         for raw in req.profiles:
             if not isinstance(raw, dict):
                 continue
-            item = dict(raw)
+            item = _strip_transient_fields(dict(raw))
             pid = str(item.get("id") or "")
             if pid and pid in existing_by_id:
                 if req.overwrite_existing:
@@ -952,17 +1169,35 @@ async def import_profiles_json(req: ImportJsonRequest):
 
 # ----------------- Browser Launch & Control -----------------
 @app.post("/api/browser/launch")
-async def launch_browser_profile(req: ActionRequest):
+async def launch_browser_profile(req: ActionRequest, request: Request):
+    base_url = str(request.base_url).rstrip("/")
+    return await _launch_browser_profile_impl(req, base_url=base_url)
+
+
+async def _launch_browser_profile_impl(req: ActionRequest, base_url: str = ""):
     profiles = load_profiles()
     profile = next((p for p in profiles if str(p["id"]) == str(req.id)), None)
     if not profile:
         return {"success": False, "error": "配置不存在"}
+
+    override_url = (req.url or "").strip()
+    if override_url.startswith("/") and base_url:
+        override_url = f"{base_url}{override_url}"
 
     pid_str = str(req.id)
     if pid_str in running_processes:
         info = running_processes[pid_str]
         proc = info.get("proc")
         if proc and proc.poll() is None:
+            if override_url and info.get("port"):
+                await _open_tab_via_cdp(info["port"], override_url)
+                return {
+                    "success": True,
+                    "message": f"已在运行中的窗口打开：{override_url}",
+                    "pid": proc.pid,
+                    "port": info.get("port"),
+                    "user_data_dir": info.get("profile_dir"),
+                }
             return {
                 "success": True,
                 "message": "该浏览器窗口已处于打开状态",
@@ -971,8 +1206,12 @@ async def launch_browser_profile(req: ActionRequest):
                 "user_data_dir": info.get("profile_dir"),
             }
 
+    if profile.get("_proxy_server_locked") and profile.get("proxy_mode") == "custom":
+        return {"success": False, "error": "该环境的代理配置已加密锁定，请先解锁本地保险库后再启动"}
+
     settings = load_settings()
-    chrome_exe = get_chrome_exe(settings.get("browser_executable"))
+    preferred_exe = (profile.get("browser_executable") or "").strip() or settings.get("browser_executable")
+    chrome_exe = get_chrome_exe(preferred_exe)
     if not chrome_exe:
         return {
             "success": False,
@@ -1017,7 +1256,7 @@ async def launch_browser_profile(req: ActionRequest):
     if proxy_mode == "custom" and proxy_server:
         cmd.append(f"--proxy-server={proxy_server}")
 
-    landing_url = profile.get("start_url") or settings.get("default_landing_page") or "https://example.com"
+    landing_url = override_url or profile.get("start_url") or settings.get("default_landing_page") or "https://example.com"
     cmd.append(landing_url)
 
     try:
@@ -1028,24 +1267,27 @@ async def launch_browser_profile(req: ActionRequest):
             "port": port,
             "profile_dir": str(p_dir),
             "start_time": time.time(),
+            "browser_executable": chrome_exe,
         }
 
         _spawn_cdp_env_task(port, pid_str, env_cfg, proc)
 
+        # Update last_used directly on raw profiles so locked encrypted secrets are never disturbed
         async with profiles_lock:
-            fresh_profiles = load_profiles()
-            for p in fresh_profiles:
+            raw_profiles = load_raw_profiles()
+            for p in raw_profiles:
                 if str(p["id"]) == pid_str:
                     p["last_used"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                     break
-            save_profiles(fresh_profiles)
+            save_raw_profiles(raw_profiles)
 
         return {
             "success": True,
             "pid": proc.pid,
             "port": port,
+            "browser": Path(chrome_exe).name,
             "user_data_dir": str(p_dir),
-            "message": f"已启动独立窗口：{profile['name']}",
+            "message": f"已启动独立窗口：{profile['name']} ({Path(chrome_exe).name})",
         }
     except Exception as e:
         return {"success": False, "error": f"启动失败: {str(e)}"}
@@ -1085,12 +1327,13 @@ async def close_browser_profile(req: ActionRequest):
 
 
 @app.post("/api/browser/batch-launch")
-async def batch_launch_browsers(req: BatchActionRequest):
+async def batch_launch_browsers(req: BatchActionRequest, request: Request):
     launched = []
     settings = load_settings()
     delay = max(0.2, settings.get("auto_stagger_delay_ms", 1200) / 1000.0)
+    base_url = str(request.base_url).rstrip("/")
     for idx, aid in enumerate(req.ids):
-        res = await launch_browser_profile(ActionRequest(id=aid))
+        res = await _launch_browser_profile_impl(ActionRequest(id=aid), base_url=base_url)
         launched.append({"id": aid, "result": res})
         if idx < len(req.ids) - 1:
             await asyncio.sleep(delay)
@@ -1122,7 +1365,7 @@ def open_folder(path: Optional[str] = None, profile_id: Optional[str] = None, ki
     if kind == "logs":
         target = LOGS_DIR
     elif profile_id:
-        profiles = load_profiles()
+        profiles = load_raw_profiles()
         prof = next((p for p in profiles if str(p["id"]) == str(profile_id)), None)
         target = get_profile_data_dir(profile_id, prof.get("user_data_dir") if prof else "")
     elif path:

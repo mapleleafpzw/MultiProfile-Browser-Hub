@@ -1,12 +1,19 @@
 # -*- coding: utf-8 -*-
-"""Lightweight pure-Python CDP (Chrome DevTools Protocol) & proxy helper.
+"""Lightweight pure-Python CDP (Chrome DevTools Protocol) & proxy helper (v2.0).
 
 Provides:
 1. Minimal RFC-6455 WebSocket client over asyncio (zero third-party dependencies).
-2. Deterministic per-profile browser environment override via CDP (Canvas/WebGL/Audio/Navigator/Screen)
-   for local multi-environment web testing and privacy isolation.
-3. Graceful Browser.close over CDP so Chromium flushes SQLite storage before exit.
-4. Standard HTTP(S) and SOCKS5 proxy connectivity testing.
+2. Native CDP protocol overrides (User-Agent + Client Hints, Timezone via
+   Emulation.setTimezoneOverride, Locale via Emulation.setLocaleOverride).
+3. Deterministic per-profile JS environment isolation script with:
+   - Native-code Function.prototype.toString masking (no global window flag leak)
+   - Canvas getImageData + non-mutating toDataURL / toBlob / OffscreenCanvas noise
+   - Cohesive WebGL1/WebGL2 parameter & extension profile
+   - AudioBuffer channel noise
+   - Deterministic MediaDevices enumerateDevices() IDs
+   - Subtle deterministic ClientRects micro-jitter & Battery normalization
+4. Graceful Browser.close over CDP so Chromium flushes SQLite storage before exit.
+5. Standard HTTP(S) and SOCKS5 proxy connectivity testing.
 """
 
 import asyncio
@@ -29,7 +36,7 @@ _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 def http_get_json_local(url: str, timeout: float = 1.5) -> Optional[Any]:
     """Fetch JSON from localhost without routing through system HTTP proxy."""
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "MultiProfile-Browser-Hub/1.0"})
+        req = urllib.request.Request(url, headers={"User-Agent": "MultiProfile-Browser-Hub/2.0"})
         with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8", errors="ignore"))
     except Exception:
@@ -182,8 +189,52 @@ class AsyncCDPClient:
                 pass
 
 
+def _derive_hex(profile_id: str, label: str) -> str:
+    return hashlib.sha256(f"mpbh-v2-{profile_id}-{label}".encode("utf-8")).hexdigest()
+
+
+def _build_webgl_profile(webgl_raw: str, seed_int: int) -> Dict[str, Any]:
+    if "(" in webgl_raw and webgl_raw.endswith(")"):
+        vendor = webgl_raw.split("(", 1)[0].strip() or "Google Inc."
+        renderer = f"ANGLE ({webgl_raw})" if not webgl_raw.startswith("ANGLE") else webgl_raw
+    else:
+        vendor = "Google Inc."
+        renderer = webgl_raw or "ANGLE (Google Inc., NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0)"
+
+    low = renderer.lower()
+    if "intel" in low:
+        max_tex = 16384 if (seed_int % 3 != 0) else 8192
+        max_vp = 16384
+        max_varying = 30
+    elif "apple" in low:
+        max_tex = 16384
+        max_vp = 16384
+        max_varying = 31
+    else:
+        max_tex = 16384
+        max_vp = 32767 if (seed_int % 2 == 0) else 16384
+        max_varying = 30
+
+    return {
+        "vendor": vendor,
+        "renderer": renderer,
+        "maxTextureSize": max_tex,
+        "maxRenderbufferSize": max_tex,
+        "maxCubeMapTextureSize": max_tex,
+        "maxVertexAttribs": 16,
+        "maxVaryingVectors": max_varying,
+        "maxVertexUniformVectors": 4096,
+        "maxFragmentUniformVectors": 1024,
+        "maxTextureImageUnits": 16,
+        "maxCombinedTextureImageUnits": 32,
+        "maxViewportDims": [max_vp, max_vp],
+        "aliasedLineWidthRange": [1, 1],
+        "aliasedPointSizeRange": [1, 1024],
+    }
+
+
 def build_environment_script(profile_id: str, fp: Dict[str, Any]) -> str:
-    """Build deterministic per-profile JS environment override payload for privacy/QA testing."""
+    """Build deterministic per-profile JS environment override payload (v2.0)."""
     seed_bytes = hashlib.sha256(f"mpbh-env-{profile_id}".encode("utf-8")).digest()
     seed_int = int.from_bytes(seed_bytes[:4], "big")
 
@@ -200,17 +251,42 @@ def build_environment_script(profile_id: str, fp: Dict[str, Any]) -> str:
     langs = [x.split(";")[0].strip() for x in lang_raw.split(",") if x.split(";")[0].strip()] or ["en-US", "en"]
 
     webgl_raw = fp.get("webgl_vendor", "Google Inc. (NVIDIA)")
-    if "(" in webgl_raw and webgl_raw.endswith(")"):
-        vendor = webgl_raw.split("(", 1)[0].strip() or "Google Inc."
-        renderer = f"ANGLE ({webgl_raw})" if not webgl_raw.startswith("ANGLE") else webgl_raw
-    else:
-        vendor = "Google Inc."
-        renderer = webgl_raw
+    webgl_cfg = _build_webgl_profile(webgl_raw, seed_int)
 
     hw_cores = fp.get("hardware_concurrency") or [4, 8, 8, 12, 16][seed_int % 5]
     dev_mem = fp.get("device_memory") or [8, 8, 16][seed_int % 3]
     canvas_noise = bool(fp.get("canvas_noise", True))
     audio_noise = bool(fp.get("audio_noise", True))
+    rect_noise = ((seed_int % 9) - 4) * 1e-5
+    if rect_noise == 0:
+        rect_noise = 2e-5
+
+    media_devices = [
+        {
+            "deviceId": "default",
+            "kind": "audioinput",
+            "label": "",
+            "groupId": _derive_hex(profile_id, "audio-in-group"),
+        },
+        {
+            "deviceId": _derive_hex(profile_id, "audio-in-1"),
+            "kind": "audioinput",
+            "label": "",
+            "groupId": _derive_hex(profile_id, "audio-in-group"),
+        },
+        {
+            "deviceId": "default",
+            "kind": "audiooutput",
+            "label": "",
+            "groupId": _derive_hex(profile_id, "audio-out-group"),
+        },
+        {
+            "deviceId": _derive_hex(profile_id, "video-in-1"),
+            "kind": "videoinput",
+            "label": "",
+            "groupId": _derive_hex(profile_id, "video-in-group"),
+        },
+    ]
 
     config = {
         "seed": seed_int,
@@ -219,19 +295,56 @@ def build_environment_script(profile_id: str, fp: Dict[str, Any]) -> str:
         "sh": sh,
         "lang": primary_lang,
         "langs": langs,
-        "webglVendor": vendor,
-        "webglRenderer": renderer,
+        "webgl": webgl_cfg,
         "cores": int(hw_cores),
         "memory": int(dev_mem),
         "canvasNoise": canvas_noise,
         "audioNoise": audio_noise,
+        "rectNoise": rect_noise,
+        "mediaDevices": media_devices,
     }
 
-    return f"""
+    cfg_json = json.dumps(config, ensure_ascii=False)
+
+    return rf"""
 (() => {{
-  if (window.__mpbh_env_applied) return;
-  window.__mpbh_env_applied = true;
-  const cfg = {json.dumps(config, ensure_ascii=False)};
+  const guardSym = Symbol.for('__mpbh_fn_guard_v2');
+  if (Function.prototype.toString[guardSym]) return;
+
+  const cfg = {cfg_json};
+  const nativeMap = new WeakMap();
+  const origToString = Function.prototype.toString;
+
+  function maskFn(fn, name, length) {{
+    try {{
+      Object.defineProperty(fn, 'name', {{ value: name, configurable: true }});
+      if (typeof length === 'number') {{
+        Object.defineProperty(fn, 'length', {{ value: length, configurable: true }});
+      }}
+    }} catch (_) {{}}
+    nativeMap.set(fn, 'function ' + name + '() {{ [native code] }}');
+    return fn;
+  }}
+
+  const patchedToString = maskFn(function toString() {{
+    if (nativeMap.has(this)) return nativeMap.get(this);
+    return origToString.call(this);
+  }}, 'toString', 0);
+
+  try {{
+    Object.defineProperty(patchedToString, guardSym, {{
+      value: true,
+      enumerable: false,
+      configurable: false,
+      writable: false,
+    }});
+    Object.defineProperty(Function.prototype, 'toString', {{
+      value: patchedToString,
+      writable: true,
+      configurable: true,
+      enumerable: false,
+    }});
+  }} catch (_) {{}}
 
   function mulberry32(a) {{
     return function() {{
@@ -242,76 +355,225 @@ def build_environment_script(profile_id: str, fp: Dict[str, Any]) -> str:
     }};
   }}
 
-  const defProp = (obj, prop, getter) => {{
-    try {{ Object.defineProperty(obj, prop, {{ get: getter, configurable: true }}); }} catch (_) {{}}
+  const defGetter = (obj, prop, getter) => {{
+    try {{
+      const fn = maskFn(getter, 'get ' + prop, 0);
+      Object.defineProperty(obj, prop, {{
+        get: fn,
+        enumerable: true,
+        configurable: true,
+      }});
+    }} catch (_) {{}}
   }};
 
-  defProp(Navigator.prototype, 'platform', () => cfg.platform);
-  defProp(Navigator.prototype, 'language', () => cfg.lang);
-  defProp(Navigator.prototype, 'languages', () => Object.freeze([...cfg.langs]));
-  defProp(Navigator.prototype, 'hardwareConcurrency', () => cfg.cores);
-  defProp(Navigator.prototype, 'deviceMemory', () => cfg.memory);
+  const patchMethod = (proto, prop, wrapperFactory) => {{
+    try {{
+      if (!proto || typeof proto[prop] !== 'function') return;
+      const orig = proto[prop];
+      const wrapped = maskFn(wrapperFactory(orig), orig.name || prop, orig.length);
+      Object.defineProperty(proto, prop, {{
+        value: wrapped,
+        writable: true,
+        configurable: true,
+        enumerable: true,
+      }});
+    }} catch (_) {{}}
+  }};
 
-  defProp(Screen.prototype, 'width', () => cfg.sw);
-  defProp(Screen.prototype, 'height', () => cfg.sh);
-  defProp(Screen.prototype, 'availWidth', () => cfg.sw);
-  defProp(Screen.prototype, 'availHeight', () => Math.max(400, cfg.sh - 40));
+  // 1. Navigator & Screen properties
+  defGetter(Navigator.prototype, 'platform', () => cfg.platform);
+  defGetter(Navigator.prototype, 'language', () => cfg.lang);
+  defGetter(Navigator.prototype, 'languages', () => Object.freeze([...cfg.langs]));
+  defGetter(Navigator.prototype, 'hardwareConcurrency', () => cfg.cores);
+  defGetter(Navigator.prototype, 'deviceMemory', () => cfg.memory);
 
-  const patchWebGL = (proto) => {{
-    if (!proto || !proto.getParameter) return;
-    const orig = proto.getParameter;
-    proto.getParameter = function(param) {{
-      if (param === 37445) return cfg.webglVendor;
-      if (param === 37446) return cfg.webglRenderer;
-      return orig.apply(this, arguments);
+  defGetter(Screen.prototype, 'width', () => cfg.sw);
+  defGetter(Screen.prototype, 'height', () => cfg.sh);
+  defGetter(Screen.prototype, 'availWidth', () => cfg.sw);
+  defGetter(Screen.prototype, 'availHeight', () => Math.max(400, cfg.sh - 40));
+  defGetter(Screen.prototype, 'colorDepth', () => 24);
+  defGetter(Screen.prototype, 'pixelDepth', () => 24);
+
+  // 2. Cohesive WebGL1 & WebGL2 parameter spoofing
+  const patchWebGL = (proto, isWebGL2) => {{
+    if (!proto) return;
+    const wg = cfg.webgl;
+    patchMethod(proto, 'getParameter', (orig) => function(param) {{
+      switch (param) {{
+        case 37445: return wg.vendor;
+        case 37446: return wg.renderer;
+        case 3379: return wg.maxTextureSize;
+        case 34024: return wg.maxRenderbufferSize;
+        case 34076: return wg.maxCubeMapTextureSize;
+        case 34921: return wg.maxVertexAttribs;
+        case 36348: return wg.maxVaryingVectors;
+        case 36347: return wg.maxVertexUniformVectors;
+        case 36349: return wg.maxFragmentUniformVectors;
+        case 34930: return wg.maxTextureImageUnits;
+        case 35661: return wg.maxCombinedTextureImageUnits;
+        case 3386: return new Int32Array(wg.maxViewportDims);
+        case 33902: return new Float32Array(wg.aliasedLineWidthRange);
+        case 33901: return new Float32Array(wg.aliasedPointSizeRange);
+        case 7938: return isWebGL2
+          ? 'WebGL 2.0 (OpenGL ES 3.0 Chromium)'
+          : 'WebGL 1.0 (OpenGL ES 2.0 Chromium)';
+        case 35724: return isWebGL2
+          ? 'WebGL GLSL ES 3.00 (OpenGL ES GLSL ES 3.00 Chromium)'
+          : 'WebGL GLSL ES 1.0 (OpenGL ES GLSL ES 1.0 Chromium)';
+        default: return orig.apply(this, arguments);
+      }}
+    }});
+  }};
+  if (typeof WebGLRenderingContext !== 'undefined') patchWebGL(WebGLRenderingContext.prototype, false);
+  if (typeof WebGL2RenderingContext !== 'undefined') patchWebGL(WebGL2RenderingContext.prototype, true);
+
+  // 3. Canvas getImageData + non-mutating toDataURL / toBlob / OffscreenCanvas noise
+  if (cfg.canvasNoise && typeof CanvasRenderingContext2D !== 'undefined') {{
+    const origGetImageData = CanvasRenderingContext2D.prototype.getImageData;
+
+    const perturbPixels = (data, w, h) => {{
+      if (!data || !data.length) return;
+      const rng = mulberry32((cfg.seed ^ Math.imul(w, 73856093) ^ Math.imul(h, 19349663)) >>> 0);
+      const step = Math.max(4, Math.floor(data.length / 256) * 4);
+      for (let i = 0; i < data.length; i += step) {{
+        if (data[i + 3] === 0) continue;
+        const ch = i + (Math.floor(rng() * 3));
+        const delta = rng() > 0.5 ? 1 : -1;
+        const v = data[ch] + delta;
+        data[ch] = v < 0 ? 0 : (v > 255 ? 255 : v);
+      }}
     }};
-  }};
-  if (typeof WebGLRenderingContext !== 'undefined') patchWebGL(WebGLRenderingContext.prototype);
-  if (typeof WebGL2RenderingContext !== 'undefined') patchWebGL(WebGL2RenderingContext.prototype);
 
-  if (cfg.canvasNoise && typeof HTMLCanvasElement !== 'undefined') {{
-    const applyNoise = (canvas) => {{
+    patchMethod(CanvasRenderingContext2D.prototype, 'getImageData', (orig) => function(sx, sy, sw, sh) {{
+      const img = orig.apply(this, arguments);
       try {{
-        if (!canvas.width || !canvas.height || canvas.width > 2048 || canvas.height > 2048) return;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) return;
-        const rng = mulberry32(cfg.seed);
-        const w = Math.min(canvas.width, 16);
-        const h = Math.min(canvas.height, 16);
-        const img = ctx.getImageData(0, 0, w, h);
-        for (let i = 0; i < img.data.length; i += 16) {{
-          const delta = rng() > 0.5 ? 1 : -1;
-          img.data[i] = Math.max(0, Math.min(255, img.data[i] + delta));
+        if (img && img.data && img.width <= 2048 && img.height <= 2048) {{
+          perturbPixels(img.data, img.width, img.height);
         }}
-        ctx.putImageData(img, 0, 0);
       }} catch (_) {{}}
+      return img;
+    }});
+
+    const cloneWithNoise = (sourceCanvas) => {{
+      try {{
+        const w = sourceCanvas.width;
+        const h = sourceCanvas.height;
+        if (!w || !h || w > 2048 || h > 2048) return null;
+        const clone = document.createElement('canvas');
+        clone.width = w;
+        clone.height = h;
+        const cctx = clone.getContext('2d');
+        if (!cctx) return null;
+        cctx.drawImage(sourceCanvas, 0, 0);
+        const img = origGetImageData.call(cctx, 0, 0, w, h);
+        perturbPixels(img.data, w, h);
+        cctx.putImageData(img, 0, 0);
+        return clone;
+      }} catch (_) {{
+        return null;
+      }}
     }};
-    const origToDataURL = HTMLCanvasElement.prototype.toDataURL;
-    HTMLCanvasElement.prototype.toDataURL = function() {{
-      applyNoise(this);
-      return origToDataURL.apply(this, arguments);
-    }};
-    const origToBlob = HTMLCanvasElement.prototype.toBlob;
-    HTMLCanvasElement.prototype.toBlob = function() {{
-      applyNoise(this);
-      return origToBlob.apply(this, arguments);
-    }};
+
+    if (typeof HTMLCanvasElement !== 'undefined') {{
+      patchMethod(HTMLCanvasElement.prototype, 'toDataURL', (orig) => function() {{
+        const clone = cloneWithNoise(this);
+        return orig.apply(clone || this, arguments);
+      }});
+      patchMethod(HTMLCanvasElement.prototype, 'toBlob', (orig) => function() {{
+        const clone = cloneWithNoise(this);
+        return orig.apply(clone || this, arguments);
+      }});
+    }}
+
+    if (typeof OffscreenCanvas !== 'undefined' && OffscreenCanvas.prototype.convertToBlob) {{
+      patchMethod(OffscreenCanvas.prototype, 'convertToBlob', (orig) => function() {{
+        try {{
+          if (this.width > 0 && this.height > 0 && this.width <= 2048 && this.height <= 2048) {{
+            const clone = new OffscreenCanvas(this.width, this.height);
+            const cctx = clone.getContext('2d');
+            if (cctx && typeof cctx.getImageData === 'function') {{
+              cctx.drawImage(this, 0, 0);
+              const img = cctx.getImageData(0, 0, this.width, this.height);
+              perturbPixels(img.data, this.width, this.height);
+              cctx.putImageData(img, 0, 0);
+              return orig.apply(clone, arguments);
+            }}
+          }}
+        }} catch (_) {{}}
+        return orig.apply(this, arguments);
+      }});
+    }}
   }}
 
+  // 4. AudioBuffer channel noise (WeakSet avoids setting visible property on Float32Array)
   if (cfg.audioNoise && typeof AudioBuffer !== 'undefined') {{
-    const origGetChannelData = AudioBuffer.prototype.getChannelData;
-    AudioBuffer.prototype.getChannelData = function() {{
-      const data = origGetChannelData.apply(this, arguments);
-      if (data && data.length > 0 && !data.__mpbh_noised) {{
-        const rng = mulberry32(cfg.seed ^ data.length);
+    const noisedBuffers = new WeakSet();
+    patchMethod(AudioBuffer.prototype, 'getChannelData', (orig) => function() {{
+      const data = orig.apply(this, arguments);
+      if (data && data.length > 0 && !noisedBuffers.has(data)) {{
+        const rng = mulberry32((cfg.seed ^ data.length) >>> 0);
         const step = Math.max(1, Math.floor(data.length / 64));
         for (let i = 0; i < data.length; i += step) {{
           data[i] += (rng() - 0.5) * 1e-7;
         }}
-        try {{ Object.defineProperty(data, '__mpbh_noised', {{ value: true }}); }} catch (_) {{}}
+        noisedBuffers.add(data);
       }}
       return data;
+    }});
+  }}
+
+  // 5. Deterministic MediaDevices enumerateDevices()
+  if (typeof MediaDevices !== 'undefined' && MediaDevices.prototype.enumerateDevices) {{
+    patchMethod(MediaDevices.prototype, 'enumerateDevices', () => function() {{
+      const list = cfg.mediaDevices.map((d) => {{
+        const info = Object.create(typeof MediaDeviceInfo !== 'undefined' ? MediaDeviceInfo.prototype : Object.prototype);
+        Object.defineProperties(info, {{
+          deviceId: {{ value: d.deviceId, enumerable: true }},
+          kind: {{ value: d.kind, enumerable: true }},
+          label: {{ value: d.label, enumerable: true }},
+          groupId: {{ value: d.groupId, enumerable: true }},
+          toJSON: {{ value: maskFn(function toJSON() {{ return {{ ...d }}; }}, 'toJSON', 0), enumerable: false }},
+        }});
+        return info;
+      }});
+      return Promise.resolve(list);
+    }});
+  }}
+
+  // 6. Subtle deterministic ClientRects micro-jitter
+  if (typeof Element !== 'undefined' && Element.prototype.getBoundingClientRect) {{
+    const jitter = cfg.rectNoise;
+    const adjustRect = (r) => {{
+      if (!r || (!r.width && !r.height)) return r;
+      try {{
+        if (typeof DOMRect !== 'undefined') {{
+          return new DOMRect(r.x + jitter, r.y, r.width + jitter, r.height);
+        }}
+      }} catch (_) {{}}
+      return r;
     }};
+    patchMethod(Element.prototype, 'getBoundingClientRect', (orig) => function() {{
+      return adjustRect(orig.apply(this, arguments));
+    }});
+  }}
+
+  // 7. Normalized Battery status for desktop consistency
+  if (typeof Navigator !== 'undefined' && Navigator.prototype.getBattery) {{
+    patchMethod(Navigator.prototype, 'getBattery', () => function() {{
+      return Promise.resolve({{
+        charging: true,
+        chargingTime: 0,
+        dischargingTime: Infinity,
+        level: 1,
+        onchargingchange: null,
+        onchargingtimechange: null,
+        ondischargingtimechange: null,
+        onlevelchange: null,
+        addEventListener: () => {{}},
+        removeEventListener: () => {{}},
+        dispatchEvent: () => false,
+      }});
+    }});
   }}
 }})();
 """
@@ -325,7 +587,7 @@ def build_ua_override_params(fp: Dict[str, Any]) -> dict:
     platform_name = "macOS" if os_type == "Mac" else "Windows"
     nav_platform = "MacIntel" if os_type == "Mac" else "Win32"
     m = re.search(r"Chrome/(\d+)\.", ua)
-    major = m.group(1) if m else "130"
+    major = m.group(1) if m else "131"
     full_ver = re.search(r"Chrome/([\d.]+)", ua)
     full_version = full_ver.group(1) if full_ver else f"{major}.0.0.0"
 
@@ -357,9 +619,12 @@ def build_ua_override_params(fp: Dict[str, Any]) -> dict:
 
 
 async def maintain_cdp_environment(port: int, profile_id: str, fp: Dict[str, Any], proc):
-    """Attach to browser CDP and apply per-profile environment parameters across tabs."""
+    """Attach to browser CDP and apply per-profile protocol & JS overrides across tabs."""
     script = build_environment_script(profile_id, fp)
     ua_params = build_ua_override_params(fp)
+    tz_id = (fp.get("timezone") or "").strip()
+    lang_raw = (fp.get("lang") or "en-US").split(",")[0].strip()
+    locale_id = lang_raw.replace("-", "_") if lang_raw else ""
 
     browser_ws = None
     for _ in range(40):
@@ -377,18 +642,25 @@ async def maintain_cdp_environment(port: int, profile_id: str, fp: Dict[str, Any
     client = AsyncCDPClient(browser_ws)
     attached_sessions = set()
 
+    async def safe_call(method: str, params: dict, sid: str):
+        try:
+            await client.call(method, params, session_id=sid)
+        except Exception:
+            pass
+
     async def apply_to_session(sid: str):
         if sid in attached_sessions:
             return
         attached_sessions.add(sid)
-        try:
-            await client.call("Page.enable", {}, session_id=sid)
-            await client.call("Page.addScriptToEvaluateOnNewDocument", {"source": script}, session_id=sid)
-            if ua_params.get("userAgent"):
-                await client.call("Emulation.setUserAgentOverride", ua_params, session_id=sid)
-            await client.call("Runtime.evaluate", {"expression": script}, session_id=sid)
-        except Exception:
-            pass
+        await safe_call("Page.enable", {}, sid)
+        await safe_call("Page.addScriptToEvaluateOnNewDocument", {"source": script}, sid)
+        if ua_params.get("userAgent"):
+            await safe_call("Emulation.setUserAgentOverride", ua_params, sid)
+        if tz_id and tz_id.lower() != "auto":
+            await safe_call("Emulation.setTimezoneOverride", {"timezoneId": tz_id}, sid)
+        if locale_id:
+            await safe_call("Emulation.setLocaleOverride", {"locale": locale_id}, sid)
+        await safe_call("Runtime.evaluate", {"expression": script}, sid)
 
     def handle_event(msg: dict):
         method = msg.get("method")
