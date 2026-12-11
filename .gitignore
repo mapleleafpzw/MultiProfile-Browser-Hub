@@ -1,0 +1,31 @@
+# Local user data, browser sandboxes, cookies & logs (NEVER commit!)
+data/
+*.log
+
+# Bundled Python runtimes & virtual environments (upload portable zips to GitHub Releases instead)
+runtime/
+runtime_mac/
+.venv/
+venv/
+env/
+
+# Build / Release outputs
+releases/
+dist/
+build/
+*.zip
+*.tar.gz
+*.exe
+*.dmg
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
