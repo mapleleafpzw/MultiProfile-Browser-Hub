@@ -206,6 +206,7 @@ html, body {
 .main-area {
   flex: 1;
   min-width: 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -246,11 +247,17 @@ html, body {
 
 .workspace {
   flex: 1;
-  overflow: auto;
-  padding: 18px 22px 28px;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 18px 22px 32px;
   display: flex;
   flex-direction: column;
   gap: 16px;
+}
+
+.workspace > * {
+  flex-shrink: 0;
 }
 
 /* KPI Grid */
@@ -453,6 +460,7 @@ html.light .btn-ghost-danger { color: #e11d48; }
   border: 1px solid var(--border-subtle);
   border-radius: 16px;
   box-shadow: var(--shadow-card);
+  flex-shrink: 0;
   overflow: hidden;
 }
 
@@ -463,11 +471,14 @@ html.light .btn-ghost-danger { color: #e11d48; }
   gap: 14px;
 }
 
-.table-scroll { overflow-x: auto; }
+.table-scroll {
+  width: 100%;
+  overflow-x: auto;
+}
 
 table.profile-table { width: 100%; border-collapse: collapse; text-align: left; }
 .profile-table thead th {
-  padding: 11px 13px;
+  padding: 10px 9px;
   background: var(--bg-elevated);
   border-bottom: 1px solid var(--border-subtle);
   font-size: 11px;
@@ -481,7 +492,7 @@ table.profile-table { width: 100%; border-collapse: collapse; text-align: left; 
 .profile-table tbody tr:last-child { border-bottom: none; }
 .profile-table tbody tr:hover { background: var(--bg-hover); }
 .profile-table tbody tr.is-running { background: var(--bg-running); }
-.profile-table td { padding: 11px 13px; vertical-align: middle; }
+.profile-table td { padding: 10px 9px; vertical-align: middle; }
 
 input[type="checkbox"].chk { width: 15px; height: 15px; accent-color: #10b981; cursor: pointer; }
 
@@ -535,7 +546,7 @@ html.light .tag-group { color: #4f46e5; }
 }
 
 .cred-line { display: flex; align-items: center; gap: 5px; font-size: 12px; }
-.cred-email { max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cred-email { max-width: 148px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .mini-btn {
   border: none;
@@ -562,7 +573,7 @@ html.light .tag-group { color: #4f46e5; }
   cursor: pointer;
 }
 .totp-pill:hover { border-color: var(--accent); }
-.totp-code { font-size: 13px; font-weight: 700; letter-spacing: 0.06em; color: var(--accent); }
+.totp-code { font-size: 13px; font-weight: 700; letter-spacing: 0.06em; color: var(--accent); white-space: nowrap; }
 
 .ring-wrap {
   position: relative;
