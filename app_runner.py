@@ -258,7 +258,9 @@ def main():
             show_error_dialog("Startup Timeout", f"Backend did not respond on port {port}.\n\nLogs:\n{tail}")
             sys.exit(1)
 
-    url = f"http://127.0.0.1:{port}"
+    index_file = BASE_DIR / "static" / "index.html"
+    ui_ver = int(index_file.stat().st_mtime) if index_file.exists() else int(time.time())
+    url = f"http://127.0.0.1:{port}/?v={ui_ver}"
     if args.no_browser:
         log(f"Headless mode running at {url}")
         try:
@@ -284,6 +286,7 @@ def main():
             "--window-position=100,50",
             "--no-first-run",
             "--no-default-browser-check",
+            "--disk-cache-size=1",
         ]
         log(f"Launching desktop window ({Path(chrome).name}): {url}")
         try:

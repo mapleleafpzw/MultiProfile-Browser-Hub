@@ -51,7 +51,7 @@ except ImportError:
     pyotp = None
 
 # ----------------- Paths -----------------
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.0.1"
 APP_DIR = Path(__file__).parent.resolve()
 DATA_DIR = APP_DIR / "data"
 PROFILES_DIR = DATA_DIR / "profiles"
@@ -673,12 +673,19 @@ async def _open_tab_via_cdp(port: int, url: str) -> bool:
         await client.close()
 
 
+_NO_CACHE_HEADERS = {
+    "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+    "Pragma": "no-cache",
+    "Expires": "0",
+}
+
+
 # ----------------- Pages & Health -----------------
 @app.get("/")
 def get_workbench():
     index_path = STATIC_DIR / "index.html"
     if index_path.exists():
-        return FileResponse(index_path)
+        return FileResponse(index_path, headers=_NO_CACHE_HEADERS)
     return HTMLResponse("<h2>MultiProfile Browser Hub v2.0 is ready.</h2>")
 
 
@@ -686,7 +693,7 @@ def get_workbench():
 def get_test_env_page():
     page_path = STATIC_DIR / "test_env.html"
     if page_path.exists():
-        return FileResponse(page_path)
+        return FileResponse(page_path, headers=_NO_CACHE_HEADERS)
     return HTMLResponse("<h2>Environment Self-Test page not found.</h2>", status_code=404)
 
 
