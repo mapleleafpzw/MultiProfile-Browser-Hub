@@ -18,7 +18,7 @@
           <div class="brand-logo"><img src="/static/app_icon.png" alt="Logo"></div>
           <div style="min-width:0;">
             <div class="brand-name">MultiProfile Hub</div>
-            <div class="brand-ver">Open Source v1.0</div>
+            <div class="brand-ver">Open Source v2.0</div>
           </div>
         </div>
 
@@ -83,6 +83,12 @@
               {{ sysInfo.chrome_available ? 'Chromium 就绪' : '未检测到浏览器' }}
             </span>
           </div>
+          <div style="display:flex; justify-content:space-between; align-items:center; padding-top:4px; border-top:1px solid var(--border-subtle);">
+            <span style="color:var(--text-muted);">本地保险库</span>
+            <button v-if="vaultInfo.locked" class="mini-btn" style="color:#f59e0b; font-weight:700;" @click="openVaultModal('unlock')">🔒 已锁定 · 解锁</button>
+            <button v-else-if="vaultInfo.enabled" class="mini-btn" style="color:var(--accent); font-weight:700;" @click="lockVaultNow" title="点击立即锁定">🛡️ 已加密 · 锁定</button>
+            <button v-else class="mini-btn" style="color:var(--text-secondary);" @click="openVaultModal('setup')" title="设置主密码加密敏感字段">🔓 未加密 · 开启</button>
+          </div>
         </div>
         <div style="display:flex; gap:6px;">
           <button class="btn btn-sm btn-secondary" style="flex:1;" @click="toggleTheme">
@@ -101,10 +107,16 @@
           <p>{{ sectionSubtitle }}</p>
         </div>
         <div class="header-actions">
+          <button class="btn btn-secondary" @click="openTestEnvLocal" title="打开内置离线环境自检页">🧪 环境检测页</button>
           <button class="btn btn-secondary" @click="openBatchModal = true">批量导入配置</button>
           <button class="btn btn-primary" @click="openCreateModal">+ 新建配置</button>
         </div>
       </header>
+
+      <div v-if="vaultInfo.locked" style="padding:9px 22px; background:rgba(245,158,11,0.14); border-bottom:1px solid rgba(245,158,11,0.35); display:flex; align-items:center; justify-content:space-between; gap:12px;">
+        <span style="font-size:12px; color:#fbbf24;">🔒 本地保险库已锁定（PBKDF2-HMAC-SHA256 保护中）。密码、2FA 密钥与代理凭据已隐藏，解锁后可查看与编辑。</span>
+        <button class="btn btn-sm btn-primary" @click="openVaultModal('unlock')">🔓 输入主密码解锁</button>
+      </div>
 
       <div v-if="sysInfo.loaded && !sysInfo.chrome_available" style="padding:9px 22px; background:var(--danger-soft); border-bottom:1px solid rgba(244,63,94,0.35); display:flex; align-items:center; justify-content:space-between;">
         <span style="font-size:12px; color:#fb7185;">⚠️ 未检测到 Chrome / Edge / Chromium 浏览器，请先安装浏览器或在“系统设置”中指定路径。</span>
@@ -218,14 +230,16 @@
                         <span class="cred-email" :title="p.username">{{ p.username || '未填写' }}</span>
                         <button v-if="p.username" class="mini-btn" @click="copyText(p.username, '用户名')" title="复制">📋</button>
                       </div>
-                      <div v-if="p.password" class="cred-line mono" style="color:var(--text-secondary); font-size:11.5px; margin-top:3px;">
+                      <div v-if="p._password_locked" style="font-size:11px; color:#f59e0b; margin-top:3px;">🔒 密码已加密锁定</div>
+                      <div v-else-if="p.password" class="cred-line mono" style="color:var(--text-secondary); font-size:11.5px; margin-top:3px;">
                         <span>{{ showPwdMap[p.id] ? p.password : '••••••••' }}</span>
                         <button class="mini-btn" @click="showPwdMap[p.id] = !showPwdMap[p.id]">👁</button>
                         <button class="mini-btn" @click="copyText(p.password, '密码')">📋</button>
                       </div>
                     </td>
                     <td>
-                      <div v-if="p.twofa_secret" class="totp-box">
+                      <span v-if="p._twofa_secret_locked" style="color:#f59e0b; font-size:11.5px;">🔒 密钥已锁定</span>
+                      <div v-else-if="p.twofa_secret" class="totp-box">
                         <div class="totp-pill" @click="copyText(p.twofa_info?.code || '', '2FA 动态码')">
                           <span class="totp-code mono">{{ formatTotp(p.twofa_info?.code) }}</span>
                         </div>
@@ -245,12 +259,16 @@
                         {{ p.proxy_mode === 'custom' ? '自定义代理' : '直连模式' }}
                       </span>
                       <div class="mono" style="font-size:11px; color:var(--text-muted); margin-top:3px; max-width:140px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
-                        {{ p.proxy_mode === 'custom' ? (p.proxy_server || '-') : '本机网络' }}
+                        {{ p._proxy_server_locked ? '🔒 代理已加密' : (p.proxy_mode === 'custom' ? (p.proxy_server || '-') : '本机网络') }}
                       </div>
                     </td>
                     <td>
                       <div class="mono" style="font-size:11.5px;">{{ p.environment?.os === 'Mac' ? 'macOS' : 'Windows' }} • {{ p.environment?.screen || '1920x1080' }}</div>
-                      <div style="font-size:10.5px; color:var(--accent); margin-top:3px;">{{ p.environment?.lang || 'en-US' }}</div>
+                      <div style="font-size:10.5px; color:var(--accent); margin-top:3px;">
+                        {{ (p.environment?.lang || 'en-US').split(',')[0] }}
+                        <span v-if="p.environment?.timezone && p.environment.timezone !== 'Auto'"> • {{ p.environment.timezone }}</span>
+                        <span v-if="p.browser_executable" style="color:var(--text-secondary);"> • {{ getBrowserShortName(p.browser_executable) }}</span>
+                      </div>
                     </td>
                     <td>
                       <div style="display:flex; align-items:center; gap:6px; font-size:11.5px;">
@@ -267,6 +285,7 @@
                       <div style="display:inline-flex; align-items:center; gap:5px;">
                         <button v-if="!p.is_running" class="btn btn-sm btn-primary" @click="launchBrowser(p)" :disabled="launchingMap[p.id]">打开窗口</button>
                         <button v-else class="btn btn-sm btn-danger" @click="closeBrowser(p)">关闭窗口</button>
+                        <button class="btn btn-secondary btn-icon-sm" @click="launchTestEnv(p)" title="在此独立环境中打开自检页">🧪</button>
                         <button class="btn btn-secondary btn-icon-sm" @click="editProfile(p)" title="编辑">✎</button>
                         <button class="btn btn-secondary btn-icon-sm" @click="cloneProfile(p)" title="克隆">❐</button>
                         <button class="btn btn-secondary btn-icon-sm" @click="openProfileFolder(p)" title="打开沙箱目录">📂</button>
@@ -414,6 +433,26 @@
           </div>
 
           <div class="panel-card panel-pad">
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+              <div>
+                <h3 style="margin:0; font-size:15px;">本地保险库加密（主密码保护）</h3>
+                <p style="margin:4px 0 0; font-size:12px; color:var(--text-secondary);">使用 PBKDF2-HMAC-SHA256 (200,000 次迭代) + CTR-HMAC 加密本地 profiles.json 中的密码、2FA 密钥与代理凭据，主密码永不写入硬盘。</p>
+              </div>
+              <div style="display:flex; gap:8px;">
+                <button v-if="!vaultInfo.enabled" class="btn btn-primary" @click="openVaultModal('setup')">🛡️ 开启主密码加密</button>
+                <template v-else>
+                  <button v-if="vaultInfo.locked" class="btn btn-primary" @click="openVaultModal('unlock')">🔓 解锁保险库</button>
+                  <button v-else class="btn btn-secondary" @click="lockVaultNow">🔒 立即锁定</button>
+                  <button class="btn btn-ghost-danger" @click="openVaultModal('disable')">关闭加密</button>
+                </template>
+              </div>
+            </div>
+            <div class="alert-box" :class="vaultInfo.enabled ? 'ok' : ''">
+              当前状态：<strong>{{ vaultInfo.locked ? '🔒 已加密（已锁定）' : (vaultInfo.enabled ? '🛡️ 已加密（已解锁）' : '🔓 未启用加密（明文 JSON 存储）') }}</strong>
+            </div>
+          </div>
+
+          <div class="panel-card panel-pad">
             <h3 style="margin:0; font-size:15px;">跨平台运行环境自检</h3>
             <div class="alert-box" style="display:flex; flex-direction:column; gap:6px;">
               <div>操作系统：<span class="mono">{{ diagInfo.os || sysInfo.os }} ({{ diagInfo.machine || '-' }})</span></div>
@@ -530,10 +569,29 @@
                 </select>
               </div>
             </div>
+            <div class="form-grid-2">
+              <div>
+                <label class="field-label">时区覆盖（CDP 协议原生级）</label>
+                <select v-model="editForm.environment.timezone" class="select-ctrl mono" style="width:100%;">
+                  <option v-for="tz in timezonePresets" :key="tz" :value="tz">{{ tz === 'Auto' ? 'Auto (跟随系统)' : tz }}</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label">独立浏览器内核（可选 · 区分引擎/TLS）</label>
+                <select v-model="editForm.browser_executable" class="select-ctrl" style="width:100%;">
+                  <option value="">跟随全局默认浏览器</option>
+                  <option v-for="b in detectedBrowsers" :key="b.path" :value="b.path">{{ b.name }} ({{ getBrowserShortName(b.path) }})</option>
+                </select>
+              </div>
+            </div>
+            <div>
+              <label class="field-label">自定义内核可执行文件路径（支持自编译 Chromium / Brave / Edge）</label>
+              <input v-model="editForm.browser_executable" type="text" class="input-ctrl mono" placeholder="留空则使用全局默认浏览器">
+            </div>
             <div><label class="field-label">User-Agent</label><textarea v-model="editForm.environment.ua" rows="2" class="textarea-ctrl mono" style="font-size:11px;"></textarea></div>
             <div class="form-grid-2">
-              <label class="alert-box" style="display:flex; align-items:center; gap:8px; cursor:pointer;"><input type="checkbox" class="chk" v-model="editForm.environment.canvas_noise"><span>Canvas 隐私微扰</span></label>
-              <label class="alert-box" style="display:flex; align-items:center; gap:8px; cursor:pointer;"><input type="checkbox" class="chk" v-model="editForm.environment.audio_noise"><span>AudioContext 隐私微扰</span></label>
+              <label class="alert-box" style="display:flex; align-items:center; gap:8px; cursor:pointer;"><input type="checkbox" class="chk" v-model="editForm.environment.canvas_noise"><span>Canvas (getImageData + 导出) 微扰</span></label>
+              <label class="alert-box" style="display:flex; align-items:center; gap:8px; cursor:pointer;"><input type="checkbox" class="chk" v-model="editForm.environment.audio_noise"><span>Audio / MediaDevices / toString 伪装</span></label>
             </div>
           </template>
         </div>
@@ -620,6 +678,33 @@
       </div>
     </div>
 
+    <!-- MODAL: VAULT ENCRYPTION -->
+    <div v-if="vaultModal.show" class="modal-backdrop" @click.self="vaultModal.show = false">
+      <div class="modal-box sm">
+        <div class="modal-head">
+          <h3 class="modal-title">{{ vaultModal.mode === 'setup' ? '🛡️ 开启本地保险库加密' : (vaultModal.mode === 'disable' ? '关闭本地保险库加密' : '🔓 解锁本地保险库') }}</h3>
+          <button class="mini-btn" @click="vaultModal.show = false">✕</button>
+        </div>
+        <div class="modal-body">
+          <div v-if="vaultModal.mode === 'setup'" class="alert-box">设置主密码后，本地 profiles.json 中的密码、2FA 密钥与代理凭据将使用 PBKDF2-HMAC-SHA256 加密存储。<strong>主密码不会保存在硬盘上，请务必牢记。</strong></div>
+          <div v-else-if="vaultModal.mode === 'disable'" class="alert-box err">关闭加密后，所有敏感字段将解密为明文写回 profiles.json。请输入当前主密码确认。</div>
+          <div v-else class="alert-box">请输入主密码以解密本地保险库中的密码、2FA 密钥与代理凭据。</div>
+          <div>
+            <label class="field-label">主密码</label>
+            <input v-model="vaultModal.password" @keyup.enter="submitVaultAction" type="password" class="input-ctrl mono" placeholder="至少 4 位字符">
+          </div>
+          <div v-if="vaultModal.mode === 'setup'">
+            <label class="field-label">确认主密码</label>
+            <input v-model="vaultModal.confirmPassword" @keyup.enter="submitVaultAction" type="password" class="input-ctrl mono" placeholder="再次输入主密码">
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button class="btn btn-secondary" @click="vaultModal.show = false">取消</button>
+          <button class="btn btn-primary" @click="submitVaultAction" :disabled="vaultModal.busy">{{ vaultModal.busy ? '处理中...' : '确认' }}</button>
+        </div>
+      </div>
+    </div>
+
     <!-- MODAL: CONFIRM -->
     <div v-if="confirmState.show" class="modal-backdrop" @click.self="confirmState.show = false">
       <div class="modal-box sm">
@@ -661,14 +746,18 @@
         const launchingMap = reactive({});
         const sysInfo = reactive({ loaded: false, os: '', chrome_available: true });
         const diagInfo = reactive({});
+        const vaultInfo = reactive({ enabled: false, unlocked: true, locked: false });
+        const detectedBrowsers = ref([]);
+        const timezonePresets = ref(['Auto', 'America/New_York', 'America/Los_Angeles', 'America/Chicago', 'Europe/London', 'Europe/Berlin', 'Asia/Tokyo', 'Asia/Singapore', 'Asia/Hong_Kong', 'Asia/Shanghai', 'Australia/Sydney', 'UTC']);
+        const vaultModal = reactive({ show: false, mode: 'unlock', password: '', confirmPassword: '', busy: false });
 
         const showEditModal = ref(false);
         const editTab = ref('basic');
         const modalTotpPreview = reactive({ code: '', remaining: 0 });
         const editForm = reactive({
           id: null, name: '', group: '默认', category: 'web', start_url: 'https://example.com',
-          username: '', password: '', twofa_secret: '', proxy_mode: 'direct', proxy_server: '', notes: '',
-          environment: { os: 'Windows', ua: '', screen: '1920x1080', lang: 'en-US,en;q=0.9', webgl_vendor: 'Google Inc. (NVIDIA)', canvas_noise: true, audio_noise: true, webrtc: 'disable_non_proxied_udp' }
+          username: '', password: '', twofa_secret: '', proxy_mode: 'direct', proxy_server: '', browser_executable: '', notes: '',
+          environment: { os: 'Windows', ua: '', screen: '1920x1080', lang: 'en-US,en;q=0.9', timezone: 'Auto', webgl_vendor: 'Google Inc. (NVIDIA)', canvas_noise: true, audio_noise: true, webrtc: 'disable_non_proxied_udp' }
         });
 
         const openBatchModal = ref(false);
@@ -751,7 +840,10 @@
         const fetchProfiles = async () => {
           try {
             const data = await (await fetch('/api/profiles')).json();
-            if (data.success) profiles.value = data.profiles || [];
+            if (data.success) {
+              profiles.value = data.profiles || [];
+              if (data.vault) Object.assign(vaultInfo, data.vault);
+            }
           } catch (_) {}
         };
         const fetchStatus = async () => {
@@ -759,9 +851,54 @@
             const data = await (await fetch('/api/status')).json();
             if (data.success) {
               sysInfo.loaded = true; sysInfo.os = data.os; sysInfo.chrome_available = data.chrome_available;
+              if (data.vault) Object.assign(vaultInfo, data.vault);
+              if (Array.isArray(data.detected_browsers)) detectedBrowsers.value = data.detected_browsers;
+              if (Array.isArray(data.timezones) && data.timezones.length) timezonePresets.value = data.timezones;
               if (data.settings) { Object.assign(appSettings, data.settings); applyTheme(appSettings.theme); }
             }
           } catch (_) {}
+        };
+        const openVaultModal = (mode) => {
+          vaultModal.mode = mode; vaultModal.password = ''; vaultModal.confirmPassword = ''; vaultModal.busy = false; vaultModal.show = true;
+        };
+        const submitVaultAction = async () => {
+          if (!vaultModal.password) return showToast('请输入主密码', 'error');
+          if (vaultModal.mode === 'setup' && vaultModal.password !== vaultModal.confirmPassword) return showToast('两次输入的主密码不一致', 'error');
+          vaultModal.busy = true;
+          try {
+            const ep = vaultModal.mode === 'setup' ? '/api/vault/setup' : (vaultModal.mode === 'disable' ? '/api/vault/disable' : '/api/vault/unlock');
+            const data = await (await fetch(ep, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: vaultModal.password }) })).json();
+            if (data.success) {
+              if (data.vault) Object.assign(vaultInfo, data.vault);
+              vaultModal.show = false;
+              await fetchProfiles();
+              showToast(data.message || '操作成功');
+            } else {
+              showToast(data.error || '操作失败', 'error');
+            }
+          } finally { vaultModal.busy = false; }
+        };
+        const lockVaultNow = async () => {
+          const data = await (await fetch('/api/vault/lock', { method: 'POST' })).json();
+          if (data.success) {
+            if (data.vault) Object.assign(vaultInfo, data.vault);
+            await fetchProfiles();
+            showToast('本地保险库已锁定', 'info');
+          }
+        };
+        const openTestEnvLocal = () => window.open('/test-env', '_blank');
+        const launchTestEnv = async (p) => {
+          launchingMap[p.id] = true;
+          try {
+            const data = await (await fetch('/api/browser/launch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: String(p.id), url: '/test-env' }) })).json();
+            if (data.success) { await fetchProfiles(); showToast(`已在 ${p.name} 中打开环境自检页`); }
+            else showToast(data.error || '打开失败', 'error', 4000);
+          } finally { launchingMap[p.id] = false; }
+        };
+        const getBrowserShortName = (path) => {
+          if (!path) return '';
+          const seg = String(path).split(/[\\/]/).pop() || path;
+          return seg.replace(/\.exe$/i, '');
         };
         const loadDiagnostics = async () => { try { Object.assign(diagInfo, await (await fetch('/api/system/diagnostics')).json()); } catch (_) {} };
         const toggleTheme = async () => {
@@ -778,13 +915,13 @@
           Object.assign(editForm, {
             id: null, name: `Profile-${Date.now().toString().slice(-4)}`, group: '默认', category: 'web',
             start_url: appSettings.default_landing_page || 'https://example.com', username: '', password: '', twofa_secret: '',
-            proxy_mode: appSettings.default_proxy_mode || 'direct', proxy_server: appSettings.default_proxy_server || '', notes: '',
+            proxy_mode: appSettings.default_proxy_mode || 'direct', proxy_server: appSettings.default_proxy_server || '', browser_executable: '', notes: '',
             environment: {
               os: hostOs,
               ua: hostOs === 'Mac'
-                ? 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36'
-                : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
-              screen: '1920x1080', lang: 'en-US,en;q=0.9', webgl_vendor: hostOs === 'Mac' ? 'Google Inc. (Apple M2)' : 'Google Inc. (NVIDIA)',
+                ? 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+                : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+              screen: '1920x1080', lang: 'en-US,en;q=0.9', timezone: 'Auto', webgl_vendor: hostOs === 'Mac' ? 'Google Inc. (Apple M2)' : 'Google Inc. (NVIDIA)',
               canvas_noise: true, audio_noise: true, webrtc: 'disable_non_proxied_udp'
             }
           });
@@ -792,12 +929,15 @@
         };
 
         const editProfile = (p) => {
+          if (vaultInfo.locked) return openVaultModal('unlock');
           proxyTestResult.value = null;
+          const envCopy = p.environment ? JSON.parse(JSON.stringify(p.environment)) : { os: defaultHostOs(), ua: '', screen: '1920x1080', lang: 'en-US,en;q=0.9', timezone: 'Auto', webgl_vendor: 'Google Inc. (NVIDIA)', canvas_noise: true, audio_noise: true, webrtc: 'disable_non_proxied_udp' };
+          if (!envCopy.timezone) envCopy.timezone = 'Auto';
           Object.assign(editForm, {
             id: p.id, name: p.name, group: p.group || '默认', category: p.category || 'web', start_url: p.start_url || 'https://example.com',
             username: p.username || '', password: p.password || '', twofa_secret: p.twofa_secret || '',
-            proxy_mode: p.proxy_mode || 'direct', proxy_server: p.proxy_server || '', notes: p.notes || '',
-            environment: p.environment ? JSON.parse(JSON.stringify(p.environment)) : { os: defaultHostOs(), ua: '', screen: '1920x1080', lang: 'en-US,en;q=0.9', webgl_vendor: 'Google Inc. (NVIDIA)', canvas_noise: true, audio_noise: true, webrtc: 'disable_non_proxied_udp' }
+            proxy_mode: p.proxy_mode || 'direct', proxy_server: p.proxy_server || '', browser_executable: p.browser_executable || '', notes: p.notes || '',
+            environment: envCopy
           });
           editTab.value = 'basic'; showEditModal.value = true; previewEditTotp();
         };
@@ -1001,12 +1141,14 @@
 
         return {
           activeSection, sectionTitle, sectionSubtitle, profiles, selectedIds, activeCategory, groupFilter, statusFilter, searchQuery, viewMode,
-          showPwdMap, launchingMap, sysInfo, diagInfo, runningCount, initializedCount, availableGroups, totpProfiles, filteredTotpProfiles, categoryTabs, filteredProfiles,
+          showPwdMap, launchingMap, sysInfo, diagInfo, vaultInfo, detectedBrowsers, timezonePresets, vaultModal,
+          runningCount, initializedCount, availableGroups, totpProfiles, filteredTotpProfiles, categoryTabs, filteredProfiles,
           isAllSelected, batchParsedLinesCount, showEditModal, editTab, editForm, modalTotpPreview, openBatchModal, isBatchImporting, batchForm,
           showBatchEditModal, batchEditForm, cookieModal, exportOnlySelected, exportFormat, exportOutput, proxyPlaygroundAddr, proxyPlaygroundRes,
           totpSearch, appSettings, isBatchLaunching, isTestingProxy, proxyTestResult, toasts, confirmState,
           toggleTheme, toggleSelectAll, openCreateModal, editProfile, cloneProfile, previewEditTotp, onCategoryChange, onEnvOsChange, randomizeEnv,
           saveProfileForm, clearProfileCache, inspectCookies, askDeleteProfile, runConfirmAction, launchBrowser, closeBrowser,
+          openVaultModal, submitVaultAction, lockVaultNow, openTestEnvLocal, launchTestEnv, getBrowserShortName,
           batchLaunchSelected, batchCloseSelected, batchDeleteSelected, openBatchEditModal, submitBatchEdit, onBatchFileSelected, submitBatchImport,
           runExport, openExportWithSelected, downloadExportFile, onImportBackupFile, copyText, openProfilesFolder, openProfileFolder, openLogsFolder,
           testCurrentProxy, testPlaygroundProxy, loadDiagnostics, saveAppSettings, formatTotp, getCatClass

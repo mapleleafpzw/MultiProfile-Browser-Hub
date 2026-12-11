@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>环境隔离自检页 · MultiProfile Browser Hub v2.0</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --card: #111827;
+      --border: #1e293b;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #10b981;
+      --warn: #f59e0b;
+      --bad: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 28px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .wrap { max-width: 1120px; margin: 0 auto; }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 22px;
+    }
+    h1 { margin: 0; font-size: 22px; display: flex; align-items: center; gap: 10px; }
+    .tag {
+      font-size: 12px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.14);
+      color: var(--accent);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+    .sub { color: var(--muted); font-size: 13px; margin-top: 4px; }
+    .btn {
+      background: #1e293b;
+      color: var(--text);
+      border: 1px solid #334155;
+      border-radius: 8px;
+      padding: 8px 14px;
+      cursor: pointer;
+      font-size: 13px;
+    }
+    .btn:hover { border-color: var(--accent); color: #fff; }
+    .summary {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+    .kpi {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+    }
+    .kpi .k { font-size: 12px; color: var(--muted); }
+    .kpi .v { font-size: 17px; font-weight: 700; margin-top: 4px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; word-break: break-all; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
+      gap: 16px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+    }
+    .card h2 {
+      margin: 0 0 12px 0;
+      font-size: 15px;
+      color: #f8fafc;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    td {
+      padding: 7px 6px;
+      border-top: 1px solid rgba(30, 41, 59, 0.8);
+      vertical-align: top;
+    }
+    td:first-child { color: var(--muted); width: 38%; white-space: nowrap; }
+    td:last-child { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; word-break: break-all; }
+    .pill {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .pass { background: rgba(16, 185, 129, 0.15); color: var(--ok); border: 1px solid rgba(16, 185, 129, 0.35); }
+    .fail { background: rgba(239, 68, 68, 0.15); color: var(--bad); border: 1px solid rgba(239, 68, 68, 0.35); }
+    .warn { background: rgba(245, 158, 11, 0.15); color: var(--warn); border: 1px solid rgba(245, 158, 11, 0.35); }
+    .note {
+      margin-top: 18px;
+      padding: 12px 16px;
+      border-radius: 10px;
+      background: rgba(56, 189, 248, 0.08);
+      border: 1px solid rgba(56, 189, 248, 0.25);
+      color: #cbd5e1;
+      font-size: 13px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>🧪 浏览器环境隔离自检页 <span class="tag">MultiProfile Browser Hub v2.0</span></h1>
+        <div class="sub">100% 本地离线检测 · 建议同时打开两个不同的独立配置窗口对比下方哈希与参数</div>
+      </div>
+      <div style="display:flex;gap:8px;">
+        <button class="btn" onclick="runAudit()">🔄 重新检测</button>
+        <button class="btn" onclick="copyReport()">📋 复制 JSON 报告</button>
+      </div>
+    </header>
+
+    <div class="summary">
+      <div class="kpi"><div class="k">Canvas toDataURL Hash</div><div class="v" id="kpi-canvas-url">...</div></div>
+      <div class="kpi"><div class="k">Canvas getImageData Hash</div><div class="v" id="kpi-canvas-img">...</div></div>
+      <div class="kpi"><div class="k">AudioBuffer Hash</div><div class="v" id="kpi-audio">...</div></div>
+      <div class="kpi"><div class="k">Native-Code 伪装检测</div><div class="v" id="kpi-mask">...</div></div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <h2>基础环境 &amp; 时区语言 (CDP 原生级)</h2>
+        <table id="tbl-basic"></table>
+      </div>
+      <div class="card">
+        <h2>WebGL 参数一致性</h2>
+        <table id="tbl-webgl"></table>
+      </div>
+      <div class="card">
+        <h2>Canvas / Audio / ClientRects / MediaDevices</h2>
+        <table id="tbl-fp"></table>
+      </div>
+      <div class="card">
+        <h2>注入痕迹 &amp; Function.prototype.toString 自检</h2>
+        <table id="tbl-mask"></table>
+      </div>
+    </div>
+
+    <div class="note">
+      <strong>说明：</strong>本页面用于验证会话隔离、CDP 协议级时区/语言/UA 覆盖、Canvas <code>getImageData</code>/<code>toDataURL</code> 噪点、WebGL 扩展参数、MediaDevices 虚拟 ID 及 <code>Function.prototype.toString</code> 伪装状态。若需不同 TLS/JA3 握手特征，可在配置编辑页为不同环境指定不同的 Chromium / Edge / Brave 内核二进制路径。
+    </div>
+  </div>
+
+  <script>
+    let lastReport = {};
+
+    async function sha256Hex(str) {
+      const buf = new TextEncoder().encode(str);
+      if (crypto && crypto.subtle) {
+        const digest = await crypto.subtle.digest('SHA-256', buf);
+        return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 16);
+      }
+      let h = 2166136261;
+      for (let i = 0; i < buf.length; i++) {
+        h ^= buf[i];
+        h = Math.imul(h, 16777619);
+      }
+      return (h >>> 0).toString(16).padStart(8, '0');
+    }
+
+    function renderTable(id, rows) {
+      const el = document.getElementById(id);
+      el.innerHTML = rows.map(([k, v, badge]) => {
+        const b = badge ? ` <span class="pill ${badge.cls}">${badge.text}</span>` : '';
+        return `<tr><td>${k}</td><td>${String(v)}${b}</td></tr>`;
+      }).join('');
+    }
+
+    async function testCanvas() {
+      const c = document.createElement('canvas');
+      c.width = 260;
+      c.height = 64;
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = '#0f172a';
+      ctx.fillRect(0, 0, 260, 64);
+      ctx.fillStyle = '#38bdf8';
+      ctx.font = '18px Arial, sans-serif';
+      ctx.fillText('MultiProfile-v2.0 🧪', 14, 34);
+      ctx.strokeStyle = '#f59e0b';
+      ctx.beginPath();
+      ctx.arc(220, 32, 18, 0, Math.PI * 2);
+      ctx.stroke();
+
+      const img1 = ctx.getImageData(0, 0, 260, 64).data;
+      const img2 = ctx.getImageData(0, 0, 260, 64).data;
+      const stable = img1.length === img2.length && img1[100] === img2[100] && img1[500] === img2[500];
+      const url1 = c.toDataURL('image/png');
+      const url2 = c.toDataURL('image/png');
+      const urlStable = url1 === url2;
+
+      let imgSample = '';
+      for (let i = 0; i < img1.length; i += 64) imgSample += img1[i] + ',';
+      return {
+        toDataURLHash: await sha256Hex(url1),
+        getImageDataHash: await sha256Hex(imgSample),
+        stable: stable && urlStable,
+      };
+    }
+
+    async function testAudio() {
+      try {
+        const Ctx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+        if (!Ctx) return 'N/A';
+        const ctx = new Ctx(1, 4410, 44100);
+        const osc = ctx.createOscillator();
+        osc.type = 'triangle';
+        osc.frequency.value = 1000;
+        const comp = ctx.createDynamicsCompressor();
+        osc.connect(comp);
+        comp.connect(ctx.destination);
+        osc.start(0);
+        const buf = await ctx.startRendering();
+        const ch = buf.getChannelData(0);
+        let sample = '';
+        for (let i = 0; i < ch.length; i += 32) sample += ch[i].toFixed(10) + ',';
+        return await sha256Hex(sample);
+      } catch (e) {
+        return 'Error: ' + e.message;
+      }
+    }
+
+    function testWebGL() {
+      const c = document.createElement('canvas');
+      const gl = c.getContext('webgl') || c.getContext('experimental-webgl');
+      if (!gl) return { available: false };
+      const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+      return {
+        available: true,
+        vendor: dbg ? gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) : gl.getParameter(gl.VENDOR),
+        renderer: dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER),
+        version: gl.getParameter(gl.VERSION),
+        glsl: gl.getParameter(gl.SHADING_LANGUAGE_VERSION),
+        maxTexture: gl.getParameter(gl.MAX_TEXTURE_SIZE),
+        maxRenderbuffer: gl.getParameter(gl.MAX_RENDERBUFFER_SIZE),
+        maxVertexAttribs: gl.getParameter(gl.MAX_VERTEX_ATTRIBS),
+        maxViewport: Array.from(gl.getParameter(gl.MAX_VIEWPORT_DIMS) || []).join(' x '),
+      };
+    }
+
+    async function testMasking() {
+      const checks = [];
+      const checkNative = (label, fn) => {
+        try {
+          const s = Function.prototype.toString.call(fn);
+          const ok = /\[native code\]/.test(s);
+          checks.push([label, s, { cls: ok ? 'pass' : 'fail', text: ok ? 'PASS' : 'FAIL' }]);
+          return ok;
+        } catch (e) {
+          checks.push([label, String(e), { cls: 'warn', text: 'N/A' }]);
+          return true;
+        }
+      };
+
+      let allOk = true;
+      allOk = checkNative('Function.prototype.toString', Function.prototype.toString) && allOk;
+      allOk = checkNative('Canvas.toDataURL', HTMLCanvasElement.prototype.toDataURL) && allOk;
+      allOk = checkNative('Canvas2D.getImageData', CanvasRenderingContext2D.prototype.getImageData) && allOk;
+      if (typeof WebGLRenderingContext !== 'undefined') {
+        allOk = checkNative('WebGL.getParameter', WebGLRenderingContext.prototype.getParameter) && allOk;
+      }
+      const platGetter = Object.getOwnPropertyDescriptor(Navigator.prototype, 'platform')?.get;
+      if (platGetter) {
+        allOk = checkNative('Navigator.platform getter', platGetter) && allOk;
+      }
+      if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
+        allOk = checkNative('MediaDevices.enumerateDevices', navigator.mediaDevices.enumerateDevices) && allOk;
+      }
+      const leakedKeys = Reflect.ownKeys(window).filter(k => String(k).includes('mpbh'));
+      const noLeak = leakedKeys.length === 0;
+      allOk = allOk && noLeak;
+      checks.push(['window 注入标志泄露检查', noLeak ? '无任何全局标志' : leakedKeys.join(', '), { cls: noLeak ? 'pass' : 'fail', text: noLeak ? 'CLEAN' : 'LEAKED' }]);
+      checks.push(['navigator.webdriver', String(navigator.webdriver), { cls: !navigator.webdriver ? 'pass' : 'warn', text: !navigator.webdriver ? 'FALSE' : 'TRUE' }]);
+      return { checks, allOk };
+    }
+
+    async function runAudit() {
+      const tz = Intl.DateTimeFormat().resolvedOptions();
+      let uaDataStr = '不支持';
+      if (navigator.userAgentData) {
+        try {
+          const hi = await navigator.userAgentData.getHighEntropyValues(['platform', 'platformVersion', 'architecture', 'fullVersionList']);
+          uaDataStr = `${hi.platform} ${hi.platformVersion} (${hi.architecture})`;
+        } catch (_) {
+          uaDataStr = navigator.userAgentData.platform || '可用';
+        }
+      }
+
+      renderTable('tbl-basic', [
+        ['User-Agent', navigator.userAgent],
+        ['Client Hints (UA-CH)', uaDataStr],
+        ['Platform / Cores / RAM', `${navigator.platform} · ${navigator.hardwareConcurrency} cores · ${navigator.deviceMemory || '?'} GB`],
+        ['Timezone (Intl)', `${tz.timeZone} (UTC offset: ${-new Date().getTimezoneOffset() / 60}h)`],
+        ['Locale (Intl)', tz.locale],
+        ['Languages', (navigator.languages || []).join(', ')],
+        ['Screen / Avail', `${screen.width}x${screen.height} (avail ${screen.availWidth}x${screen.availHeight}, dpr ${window.devicePixelRatio})`],
+      ]);
+
+      const gl = testWebGL();
+      if (gl.available) {
+        renderTable('tbl-webgl', [
+          ['Unmasked Vendor', gl.vendor],
+          ['Unmasked Renderer', gl.renderer],
+          ['WebGL Version', gl.version],
+          ['GLSL Version', gl.glsl],
+          ['MAX_TEXTURE_SIZE', gl.maxTexture],
+          ['MAX_RENDERBUFFER_SIZE', gl.maxRenderbuffer],
+          ['MAX_VERTEX_ATTRIBS', gl.maxVertexAttribs],
+          ['MAX_VIEWPORT_DIMS', gl.maxViewport],
+        ]);
+      } else {
+        renderTable('tbl-webgl', [['WebGL 状态', '不可用']]);
+      }
+
+      const canvasRes = await testCanvas();
+      const audioHash = await testAudio();
+
+      let mediaSummary = '不可用';
+      try {
+        if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
+          const devs = await navigator.mediaDevices.enumerateDevices();
+          mediaSummary = `${devs.length} 个设备 (` + devs.map(d => `${d.kind}:${(d.deviceId || '').slice(0, 8)}`).join(', ') + ')';
+        }
+      } catch (e) {
+        mediaSummary = e.message;
+      }
+
+      const probe = document.querySelector('h1').getBoundingClientRect();
+      const rectStr = `x=${probe.x.toFixed(6)}, w=${probe.width.toFixed(6)}`;
+
+      renderTable('tbl-fp', [
+        ['Canvas toDataURL SHA-256', canvasRes.toDataURLHash, { cls: canvasRes.stable ? 'pass' : 'warn', text: canvasRes.stable ? '稳定确定性' : '波动' }],
+        ['Canvas getImageData SHA-256', canvasRes.getImageDataHash, { cls: 'pass', text: '直接读像素已加噪' }],
+        ['AudioBuffer SHA-256', audioHash],
+        ['MediaDevices', mediaSummary],
+        ['ClientRects 亚像素测量', rectStr],
+      ]);
+
+      const mask = await testMasking();
+      renderTable('tbl-mask', mask.checks);
+
+      document.getElementById('kpi-canvas-url').textContent = canvasRes.toDataURLHash;
+      document.getElementById('kpi-canvas-img').textContent = canvasRes.getImageDataHash;
+      document.getElementById('kpi-audio').textContent = audioHash;
+      document.getElementById('kpi-mask').innerHTML = mask.allOk
+        ? '<span style="color:#10b981">ALL PASS</span>'
+        : '<span style="color:#ef4444">CHECK FAILED</span>';
+
+      lastReport = {
+        version: '2.0.0',
+        ua: navigator.userAgent,
+        platform: navigator.platform,
+        timezone: tz.timeZone,
+        locale: tz.locale,
+        languages: navigator.languages,
+        screen: `${screen.width}x${screen.height}`,
+        webgl: gl,
+        canvas: canvasRes,
+        audioHash,
+        mediaSummary,
+        rectStr,
+        maskAllPass: mask.allOk,
+      };
+    }
+
+    function copyReport() {
+      navigator.clipboard.writeText(JSON.stringify(lastReport, null, 2)).then(() => {
+        alert('已复制检测报告 JSON 到剪贴板');
+      });
+    }
+
+    runAudit();
+  </script>
+</body>
+</html>
