@@ -15,9 +15,11 @@ Open-source multi-profile Chromium workspace manager (Windows / macOS / Linux):
 
 import asyncio
 import json
+import math
 import os
 import platform
 import random
+import shlex
 import shutil
 import socket
 import sqlite3
@@ -39,9 +41,12 @@ from pydantic import BaseModel
 from cdp_helper import (
     AsyncCDPClient,
     close_browser_via_cdp,
+    export_cookies_via_cdp,
     http_get_json_local,
+    import_cookies_via_cdp,
     maintain_cdp_environment,
     test_proxy_connectivity,
+    tile_browser_window_via_cdp,
 )
 from vault_crypto import LocalVault
 
@@ -51,7 +56,7 @@ except ImportError:
     pyotp = None
 
 # ----------------- Paths -----------------
-APP_VERSION = "2.0.1"
+APP_VERSION = "2.1.0"
 APP_DIR = Path(__file__).parent.resolve()
 DATA_DIR = APP_DIR / "data"
 PROFILES_DIR = DATA_DIR / "profiles"
@@ -126,6 +131,8 @@ DEFAULT_SETTINGS = {
     "auto_stagger_delay_ms": 1200,
     "theme": "dark",
     "browser_executable": "",
+    "extensions_dir": "",
+    "extra_launch_args": "",
 }
 
 
@@ -290,6 +297,8 @@ class ProfileItem(BaseModel):
     proxy_mode: Optional[str] = "direct"  # direct | custom
     proxy_server: Optional[str] = ""
     browser_executable: Optional[str] = ""
+    extensions_dir: Optional[str] = ""
+    extra_urls: Optional[str] = ""
     environment: Optional[EnvironmentConfig] = None
     user_data_dir: Optional[str] = ""
     notes: Optional[str] = ""
@@ -302,6 +311,8 @@ class BatchImportRequest(BaseModel):
     start_url: Optional[str] = "https://example.com"
     proxy_mode: Optional[str] = "direct"
     proxy_server: Optional[str] = ""
+    proxy_pool_text: Optional[str] = ""
+    skip_duplicates: Optional[bool] = True
     os_type: Optional[str] = "Auto"
 
 
@@ -313,9 +324,13 @@ class BatchActionRequest(BaseModel):
 class BatchUpdateRequest(BaseModel):
     ids: List[str]
     group: Optional[str] = None
+    category: Optional[str] = None
     proxy_mode: Optional[str] = None
     proxy_server: Optional[str] = None
     start_url: Optional[str] = None
+    timezone: Optional[str] = None
+    browser_executable: Optional[str] = None
+    randomize_environment: Optional[bool] = False
 
 
 class ActionRequest(BaseModel):
@@ -341,6 +356,21 @@ class VaultPasswordRequest(BaseModel):
     password: str
 
 
+class VaultChangePasswordRequest(BaseModel):
+    old_password: str
+    new_password: str
+
+
+class TileWindowsRequest(BaseModel):
+    cols: Optional[int] = 0
+    screen_width: Optional[int] = 1920
+    screen_height: Optional[int] = 1040
+
+
+class CookieImportRequest(BaseModel):
+    cookies: List[dict]
+
+
 # ----------------- Runtime Tracking -----------------
 running_processes: Dict[str, Dict[str, Any]] = {}
 last_ui_heartbeat: float = time.time()
@@ -349,6 +379,33 @@ _COOKIE_CACHE: Dict[str, Dict[str, Any]] = {}
 
 
 # ----------------- Helpers -----------------
+def _resolve_extension_dirs(raw_paths: str) -> List[str]:
+    if not raw_paths or not raw_paths.strip():
+        return []
+    out: List[str] = []
+    seen = set()
+    tokens = [t.strip() for t in raw_paths.replace("\n", ",").replace(";", ",").split(",") if t.strip()]
+    for tok in tokens:
+        p = Path(tok)
+        if not p.is_absolute():
+            p = (APP_DIR / tok).resolve()
+        if not p.exists() or not p.is_dir():
+            continue
+        if (p / "manifest.json").exists():
+            s = str(p.resolve())
+            if s not in seen:
+                seen.add(s)
+                out.append(s)
+        else:
+            for sub in sorted(p.iterdir()):
+                if sub.is_dir() and (sub / "manifest.json").exists():
+                    s = str(sub.resolve())
+                    if s not in seen:
+                        seen.add(s)
+                        out.append(s)
+    return out
+
+
 def default_os_for_host() -> str:
     return "Mac" if sys.platform == "darwin" else "Windows"
 
@@ -764,6 +821,24 @@ async def disable_vault(req: VaultPasswordRequest):
     return {"success": True, "vault": vault.status(), "message": "已关闭主密码加密并恢复明文存储"}
 
 
+@app.post("/api/vault/change-password")
+async def change_vault_password(req: VaultChangePasswordRequest):
+    if not vault.is_enabled():
+        return {"success": False, "error": "尚未启用保险库加密，请先开启主密码加密"}
+    if len(req.new_password or "") < 4:
+        return {"success": False, "error": "新主密码长度至少需要 4 个字符"}
+    if not vault.unlock(req.old_password):
+        return {"success": False, "error": "原主密码不正确"}
+    async with profiles_lock:
+        decrypted = load_profiles()
+        try:
+            vault.setup(req.new_password)
+        except ValueError as e:
+            return {"success": False, "error": str(e)}
+        save_profiles(decrypted)
+    return {"success": True, "vault": vault.status(), "message": "主密码已更换并重新加密所有敏感凭据"}
+
+
 # ----------------- System & Browser Discovery -----------------
 @app.get("/api/browsers/detected")
 def get_detected_browsers():
@@ -871,6 +946,8 @@ async def add_profile(req: ProfileItem):
             "proxy_mode": req.proxy_mode or settings.get("default_proxy_mode", "direct"),
             "proxy_server": req.proxy_server or settings.get("default_proxy_server", ""),
             "browser_executable": (req.browser_executable or "").strip(),
+            "extensions_dir": (req.extensions_dir or "").strip(),
+            "extra_urls": (req.extra_urls or "").strip(),
             "environment": env_cfg,
             "user_data_dir": rel_dir,
             "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -933,6 +1010,8 @@ async def update_profile(req: ProfileItem):
                 p["proxy_mode"] = req.proxy_mode or "direct"
                 p["proxy_server"] = req.proxy_server or ""
                 p["browser_executable"] = (req.browser_executable or "").strip()
+                p["extensions_dir"] = (req.extensions_dir or "").strip()
+                p["extra_urls"] = (req.extra_urls or "").strip()
                 p["notes"] = req.notes or ""
                 if req.environment:
                     p["environment"] = req.environment.model_dump()
@@ -958,15 +1037,55 @@ async def batch_update_profiles(req: BatchUpdateRequest):
             if str(p.get("id")) in id_set:
                 if req.group is not None and req.group.strip():
                     p["group"] = req.group.strip()
+                if req.category is not None and req.category.strip():
+                    p["category"] = req.category.strip()
                 if req.proxy_mode is not None and req.proxy_mode.strip():
                     p["proxy_mode"] = req.proxy_mode.strip()
                 if req.proxy_server is not None:
                     p["proxy_server"] = req.proxy_server.strip()
                 if req.start_url is not None and req.start_url.strip():
-                    p["start_url"] = req.start_url.strip()
+                    u = req.start_url.strip()
+                    if "://" not in u and not u.startswith("about:"):
+                        u = f"https://{u}"
+                    p["start_url"] = u
+                if req.browser_executable is not None:
+                    be = req.browser_executable.strip()
+                    p["browser_executable"] = "" if be == "__DEFAULT__" else be
+                if req.randomize_environment:
+                    cur_os = (p.get("environment") or {}).get("os", "Auto")
+                    cur_tz = (p.get("environment") or {}).get("timezone", "Auto")
+                    new_env = generate_random_environment(cur_os).model_dump()
+                    new_env["timezone"] = (req.timezone.strip() if (req.timezone and req.timezone.strip()) else cur_tz)
+                    p["environment"] = new_env
+                elif req.timezone is not None and req.timezone.strip():
+                    if not isinstance(p.get("environment"), dict):
+                        p["environment"] = generate_random_environment().model_dump()
+                    p["environment"]["timezone"] = req.timezone.strip()
                 updated += 1
         save_profiles(profiles)
         return {"success": True, "updated": updated}
+
+
+@app.get("/api/profiles/{profile_id}/cookies/export")
+async def export_profile_cookies_live(profile_id: str):
+    info = running_processes.get(str(profile_id))
+    if not info or not info.get("proc") or info["proc"].poll() is not None or not info.get("port"):
+        return {"success": False, "error": "请先启动该浏览器窗口后再导出实时 Cookies"}
+    cookies = await export_cookies_via_cdp(info["port"])
+    if cookies is None:
+        return {"success": False, "error": "无法连接到浏览器 CDP 接口读取 Cookies"}
+    return {"success": True, "count": len(cookies), "cookies": cookies}
+
+
+@app.post("/api/profiles/{profile_id}/cookies/import")
+async def import_profile_cookies_live(profile_id: str, req: CookieImportRequest):
+    info = running_processes.get(str(profile_id))
+    if not info or not info.get("proc") or info["proc"].poll() is not None or not info.get("port"):
+        return {"success": False, "error": "请先启动该浏览器窗口后再导入 Cookies"}
+    ok, count, err = await import_cookies_via_cdp(info["port"], req.cookies)
+    if not ok:
+        return {"success": False, "error": err}
+    return {"success": True, "count": count, "message": f"已成功注入 {count} 条 Cookies，刷新目标网页即可生效"}
 
 
 @app.get("/api/profiles/{profile_id}/cookies")
@@ -1049,21 +1168,32 @@ async def batch_import(req: BatchImportRequest):
         return {"success": False, "error": "输入内容为空"}
 
     cat = req.category or "web"
-    start_url = req.start_url or CATEGORY_DEFAULT_URLS.get(cat, "https://example.com")
+    raw_url = (req.start_url or "").strip()
+    if raw_url and "://" not in raw_url and not raw_url.startswith("about:"):
+        raw_url = f"https://{raw_url}"
+    start_url = raw_url or CATEGORY_DEFAULT_URLS.get(cat, "https://example.com")
+    proxy_pool = [l.strip() for l in (req.proxy_pool_text or "").splitlines() if l.strip()]
     imported = []
+    skipped_duplicates = 0
 
     async with profiles_lock:
         profiles = load_profiles()
+        existing_users = {
+            (p.get("username") or "").strip().lower()
+            for p in profiles
+            if (p.get("username") or "").strip()
+        }
+        pool_idx = 0
         for line in lines:
-            username, password, twofa_secret = "", "", ""
+            username, password, twofa_secret, row_proxy = "", "", "", ""
             if "----" in line:
                 parts = [p.strip() for p in line.split("----")]
             elif "\t" in line:
                 parts = [p.strip() for p in line.split("\t")]
-            elif ":" in line and not line.startswith("http"):
-                parts = [p.strip() for p in line.split(":")]
             elif "," in line:
                 parts = [p.strip() for p in line.split(",")]
+            elif ":" in line and not line.startswith("http"):
+                parts = [p.strip() for p in line.split(":")]
             else:
                 parts = [line]
 
@@ -1073,6 +1203,24 @@ async def batch_import(req: BatchImportRequest):
                 password = parts[1]
             if len(parts) >= 3:
                 twofa_secret = parts[2]
+            if len(parts) >= 4:
+                row_proxy = parts[3]
+
+            user_key = username.strip().lower()
+            if req.skip_duplicates and user_key and user_key in existing_users:
+                skipped_duplicates += 1
+                continue
+
+            item_proxy_mode = req.proxy_mode or "direct"
+            item_proxy_server = req.proxy_server or ""
+            if row_proxy:
+                item_proxy_mode = "custom"
+                item_proxy_server = row_proxy if "://" in row_proxy else f"http://{row_proxy}"
+            elif proxy_pool:
+                assigned = proxy_pool[pool_idx % len(proxy_pool)]
+                pool_idx += 1
+                item_proxy_mode = "custom"
+                item_proxy_server = assigned if "://" in assigned else f"http://{assigned}"
 
             new_id = generate_next_id(profiles)
             rel_dir = _portable_rel_path(new_id)
@@ -1088,9 +1236,11 @@ async def batch_import(req: BatchImportRequest):
                 "username": username,
                 "password": password,
                 "twofa_secret": twofa_secret,
-                "proxy_mode": req.proxy_mode or "direct",
-                "proxy_server": req.proxy_server or "",
+                "proxy_mode": item_proxy_mode,
+                "proxy_server": item_proxy_server,
                 "browser_executable": "",
+                "extensions_dir": "",
+                "extra_urls": "",
                 "environment": generate_random_environment(req.os_type or "Auto").model_dump(),
                 "user_data_dir": rel_dir,
                 "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -1099,9 +1249,11 @@ async def batch_import(req: BatchImportRequest):
             }
             profiles.append(item)
             imported.append(item)
+            if user_key:
+                existing_users.add(user_key)
 
         save_profiles(profiles)
-        return {"success": True, "count": len(imported), "profiles": imported}
+        return {"success": True, "count": len(imported), "skipped_duplicates": skipped_duplicates, "profiles": imported}
 
 
 @app.post("/api/profiles/export")
@@ -1263,8 +1415,30 @@ async def _launch_browser_profile_impl(req: ActionRequest, base_url: str = ""):
     if proxy_mode == "custom" and proxy_server:
         cmd.append(f"--proxy-server={proxy_server}")
 
+    ext_raw = (profile.get("extensions_dir") or "").strip() or (settings.get("extensions_dir") or "").strip()
+    ext_dirs = _resolve_extension_dirs(ext_raw)
+    if ext_dirs:
+        cmd.append(f"--load-extension={','.join(ext_dirs)}")
+
+    extra_args_raw = (settings.get("extra_launch_args") or "").strip()
+    if extra_args_raw:
+        try:
+            for tok in shlex.split(extra_args_raw, posix=(sys.platform != "win32")):
+                if tok.startswith("--"):
+                    cmd.append(tok)
+        except Exception:
+            pass
+
     landing_url = override_url or profile.get("start_url") or settings.get("default_landing_page") or "https://example.com"
     cmd.append(landing_url)
+
+    if not override_url:
+        extra_urls_raw = (profile.get("extra_urls") or "").strip()
+        if extra_urls_raw:
+            for u in extra_urls_raw.replace(",", "\n").splitlines():
+                u = u.strip()
+                if u:
+                    cmd.append(u if "://" in u else f"https://{u}")
 
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -1354,6 +1528,53 @@ async def batch_close_browsers(req: BatchActionRequest):
         res = await close_browser_profile(ActionRequest(id=aid))
         closed.append({"id": aid, "result": res})
     return {"success": True, "closed": closed}
+
+
+@app.post("/api/browser/close-all")
+async def close_all_browsers():
+    running_ids = [
+        pid for pid, info in list(running_processes.items())
+        if info.get("proc") and info["proc"].poll() is None
+    ]
+    for pid in running_ids:
+        await close_browser_profile(ActionRequest(id=pid))
+    return {"success": True, "closed_count": len(running_ids), "message": f"已关闭全部 {len(running_ids)} 个运行中窗口"}
+
+
+@app.post("/api/browser/tile")
+async def tile_running_browsers(req: TileWindowsRequest):
+    active = [
+        (pid, info)
+        for pid, info in list(running_processes.items())
+        if info.get("proc") and info["proc"].poll() is None and info.get("port")
+    ]
+    n = len(active)
+    if n == 0:
+        return {"success": False, "error": "当前没有正在运行的浏览器窗口"}
+
+    cols = req.cols if (req.cols and req.cols > 0) else (1 if n == 1 else (2 if n <= 4 else (3 if n <= 9 else 4)))
+    rows = max(1, math.ceil(n / cols))
+    sw = max(800, int(req.screen_width or 1920))
+    sh = max(600, int(req.screen_height or 1040))
+    cell_w = sw // cols
+    cell_h = sh // rows
+
+    tasks = []
+    for idx, (_pid, info) in enumerate(active):
+        r_idx = idx // cols
+        c_idx = idx % cols
+        tasks.append(
+            tile_browser_window_via_cdp(
+                info["port"],
+                left=c_idx * cell_w,
+                top=r_idx * cell_h,
+                width=cell_w,
+                height=cell_h,
+            )
+        )
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    tiled = sum(1 for r in results if r is True)
+    return {"success": True, "tiled": tiled, "total": n, "grid": f"{cols}x{rows}", "message": f"已将 {tiled}/{n} 个窗口按 {cols}×{rows} 网格平铺"}
 
 
 # ----------------- TOTP, Proxy & Folder Utilities -----------------

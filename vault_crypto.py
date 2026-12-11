@@ -140,6 +140,15 @@ class LocalVault:
         if self.meta_file.exists():
             self.meta_file.unlink()
 
+    def verify_password(self, master_password: str) -> bool:
+        if not self.is_enabled():
+            return False
+        meta = json.loads(self.meta_file.read_text(encoding="utf-8"))
+        salt = base64.b64decode(meta["salt"])
+        expected_verifier = base64.b64decode(meta["verifier"])
+        _, _, verifier = _derive_keys(master_password, salt)
+        return hmac.compare_digest(verifier, expected_verifier)
+
     def encrypt_profile(self, prof: dict) -> dict:
         if not self.is_enabled() or not self.is_unlocked():
             return prof

@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/Release-v2.0.0-10b981?style=flat-square" />
+  <img alt="Version" src="https://img.shields.io/badge/Release-v2.1.0-10b981?style=flat-square" />
   <img alt="License" src="https://img.shields.io/badge/License-MIT-3b82f6?style=flat-square" />
   <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-6366f1?style=flat-square" />
   <img alt="Offline UI" src="https://img.shields.io/badge/UI-100%25%20Offline%20Zero%20CDN-0d9488?style=flat-square" />
@@ -26,7 +26,15 @@
 
 ---
 
-## v2.0 核心升级
+## v2.1 / v2.0 核心升级
+
+- **✨ v2.1.0 效率与运维增强**：
+  - **代理池 1 对 1 批量分配 & 自动去重**：批量导入支持行内第 4 列附独立代理或粘贴代理池按序自动分配，并自动跳过重复项。
+  - **一键多窗口网格平铺 (`Browser.setWindowBounds`) + 一键关闭全部窗口**：跨平台自动按屏幕尺寸将多开窗口平铺成 `2×2 / 3×2 / 3×3` 网格。
+  - **批量修改扩展**：支持批量修改目标网址、时区、浏览器内核以及一键重新随机生成环境参数。
+  - **Chrome 扩展插件加载 (`--load-extension`) & 多标签页启动**：支持全局或单配置指定本地扩展目录、附加启动参数与附加默认打开网址。
+  - **实时 CDP Cookies 导出/注入 (JSON) & 保险库更换主密码**：一键导出/注入运行中窗口的明文 Cookies，并支持安全更换主密码。
+  - **卡片视图功能对齐**：卡片视图补齐自检页、克隆、打开目录与保险库锁定状态提示。
 
 针对社区反馈与安全/隔离深度评测，**v2.0** 完成了以下重点工程升级：
 

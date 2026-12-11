@@ -723,6 +723,120 @@ async def close_browser_via_cdp(port: int, timeout: float = 2.0) -> bool:
         await client.close()
 
 
+async def tile_browser_window_via_cdp(port: int, left: int, top: int, width: int, height: int, timeout: float = 2.5) -> bool:
+    """Move and resize a running Chromium window cross-platform via CDP Browser.setWindowBounds."""
+    info = await asyncio.to_thread(http_get_json_local, f"http://127.0.0.1:{port}/json/version", 0.8)
+    ws_url = info.get("webSocketDebuggerUrl") if info else None
+    if not ws_url:
+        return False
+    client = AsyncCDPClient(ws_url)
+    try:
+        await client.connect(timeout=timeout)
+        targets = await client.call("Target.getTargets", {}, timeout=timeout)
+        page_tid = None
+        for t in targets.get("result", {}).get("targetInfos", []):
+            if t.get("type") == "page":
+                page_tid = t.get("targetId")
+                break
+        if not page_tid:
+            return False
+        win = await client.call("Browser.getWindowForTarget", {"targetId": page_tid}, timeout=timeout)
+        wid = win.get("result", {}).get("windowId")
+        if wid is None:
+            return False
+        await client.call("Browser.setWindowBounds", {"windowId": wid, "bounds": {"windowState": "normal"}}, timeout=timeout)
+        await client.call(
+            "Browser.setWindowBounds",
+            {
+                "windowId": wid,
+                "bounds": {
+                    "left": int(left),
+                    "top": int(top),
+                    "width": max(360, int(width)),
+                    "height": max(300, int(height)),
+                },
+            },
+            timeout=timeout,
+        )
+        return True
+    except Exception:
+        return False
+    finally:
+        await client.close()
+
+
+async def export_cookies_via_cdp(port: int, timeout: float = 3.5) -> Optional[list]:
+    """Export live decrypted cookies from a running Chromium profile via CDP Storage.getCookies."""
+    info = await asyncio.to_thread(http_get_json_local, f"http://127.0.0.1:{port}/json/version", 0.8)
+    ws_url = info.get("webSocketDebuggerUrl") if info else None
+    if not ws_url:
+        return None
+    client = AsyncCDPClient(ws_url)
+    try:
+        await client.connect(timeout=timeout)
+        res = await client.call("Storage.getCookies", {}, timeout=timeout)
+        cookies = res.get("result", {}).get("cookies")
+        if isinstance(cookies, list):
+            return cookies
+        return []
+    except Exception:
+        return None
+    finally:
+        await client.close()
+
+
+async def import_cookies_via_cdp(port: int, cookies: list, timeout: float = 4.0) -> Tuple[bool, int, str]:
+    """Import standard JSON cookie objects into a running Chromium profile via CDP Storage.setCookies."""
+    info = await asyncio.to_thread(http_get_json_local, f"http://127.0.0.1:{port}/json/version", 0.8)
+    ws_url = info.get("webSocketDebuggerUrl") if info else None
+    if not ws_url:
+        return False, 0, "未连接到运行中的浏览器 CDP 端口"
+    cleaned = []
+    valid_samesite = {"Strict", "Lax", "None"}
+    for raw in cookies or []:
+        if not isinstance(raw, dict):
+            continue
+        name = raw.get("name")
+        value = raw.get("value")
+        if not name or value is None:
+            continue
+        item: Dict[str, Any] = {
+            "name": str(name),
+            "value": str(value),
+            "path": str(raw.get("path") or "/"),
+        }
+        domain = raw.get("domain") or raw.get("host")
+        if domain:
+            item["domain"] = str(domain)
+        elif raw.get("url"):
+            item["url"] = str(raw["url"])
+        else:
+            continue
+        if raw.get("secure") is not None:
+            item["secure"] = bool(raw["secure"])
+        if raw.get("httpOnly") is not None:
+            item["httpOnly"] = bool(raw["httpOnly"])
+        ss = raw.get("sameSite")
+        if isinstance(ss, str) and ss.capitalize() in valid_samesite:
+            item["sameSite"] = ss.capitalize()
+        exp = raw.get("expires", raw.get("expirationDate"))
+        if isinstance(exp, (int, float)) and exp > 0:
+            item["expires"] = float(exp)
+        cleaned.append(item)
+    if not cleaned:
+        return False, 0, "JSON 中未解析到有效的 Cookie 条目"
+
+    client = AsyncCDPClient(ws_url)
+    try:
+        await client.connect(timeout=timeout)
+        await client.call("Storage.setCookies", {"cookies": cleaned}, timeout=timeout)
+        return True, len(cleaned), ""
+    except Exception as e:
+        return False, 0, f"CDP 注入 Cookie 失败: {e}"
+    finally:
+        await client.close()
+
+
 def _test_socks5_proxy(host: str, port: int, username: Optional[str], password: Optional[str], timeout: float = 6.0) -> dict:
     """Minimal SOCKS5 handshake + HTTP GET http://api.ipify.org?format=json."""
     t0 = time.time()
